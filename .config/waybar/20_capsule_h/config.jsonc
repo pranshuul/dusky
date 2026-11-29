@@ -39,8 +39,10 @@
   "hyprland/workspaces": {
     "on-click": "activate",
     "cursor": true,
-    "format": "{id}"
-  },
+    "format": "{icon}"
+  ,
+    // Personal: pinned workspaces 1 foot, 2 Claude, 3 Zen (logos from ~/.local/share/fonts/dusky-app-icons.ttf)
+    "format-icons": { "1": "􏀀", "2": "􏀁", "3": "􏀂", "4": "4", "5": "5", "6": "6", "7": "7", "8": "8", "9": "9", "10": "10" }},
   "custom/separator": {
     "format": "|",
     "tooltip": false
