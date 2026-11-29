@@ -26,19 +26,27 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use crate::appearance::{self, FloatTransition, NavDirection, NavTransition};
 use crate::backend::controls::{self, ServiceStatus, Snapshot};
 use crate::backend::system as sys;
 use crate::backend::worker;
 use crate::config::{
-    ActionConfig, AppConfig, ChangeAction, ItemConfig, PageConfig, SectionConfig, ToggleActionPair,
+    ActionConfig, AppConfig, ButtonProperty, ChangeAction, ItemConfig, ItemProperties,
+    LoadedConfig, PageConfig, SectionConfig, ToggleActionPair, ValueConfig,
 };
 use crate::icons::render_icon;
-use crate::theme::{AppTheme, mix, saturate};
+use crate::theme::{AppTheme, ThemeStamp, mix, saturate};
 
 pub type Element<'a, Message> = iced_core::Element<'a, Message, iced_core::Theme, crate::renderer::Renderer>;
+type DismissChannel = (
+    iced_futures::futures::channel::mpsc::UnboundedSender<()>,
+    std::sync::Mutex<Option<iced_futures::futures::channel::mpsc::UnboundedReceiver<()>>>,
+);
 
 const CORE_CONTROLS: [&str; 4] = ["Volume", "Microphone", "Night Light", "Brightness"];
-const PROFILE_OPTIONS: [&str; 3] = ["Balanced", "Performance", "Power Saver"];
+const SIDEBAR_ANIM_DURATION: Duration = Duration::from_millis(170);
+const SEARCH_ANIM_DURATION: Duration = Duration::from_millis(140);
+const EXPANDER_ANIM_DURATION: Duration = Duration::from_millis(170);
 const GROUP_BACKGROUND_MIX: f32 = 0.35;
 const HOVER_HIGHLIGHT_MIX: f32 = 0.12;
 const ICON_HOVER_HIGHLIGHT_MIX: f32 = 0.1;
@@ -57,6 +65,7 @@ pub enum NavView {
     SubPage {
         parent_page: usize,
         title: String,
+        occurrence: usize,
         sections: Vec<SectionConfig>,
     },
 }
@@ -69,11 +78,22 @@ pub struct SearchLocation {
     path: Vec<usize>,
 }
 
-struct SearchHit<'a> {
-    item: &'a ItemConfig,
+#[derive(Debug, Clone)]
+struct CachedSearchHit {
     breadcrumb: String,
     location: SearchLocation,
     score: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SliderHint {
+    Generic,
+    NativeVolume,
+    NativeMicrophone,
+    NativeBrightness,
+    NativeSunset,
+    DefaultVolumeAction,
+    DefaultBrightnessAction,
 }
 
 // ---------------------------------------------------------------------------
@@ -85,9 +105,10 @@ pub enum Message {
     SelectPage(usize),
     OpenSearchResult(SearchLocation),
     SearchPositioned { started: Instant, offset: Option<f32> },
-    SearchHighlightTick,
+    AnimationFrame(Instant),
     PushSubPage {
         title: String,
+        occurrence: usize,
         sections: Vec<SectionConfig>,
     },
     PopSubPage,
@@ -119,7 +140,6 @@ pub enum Message {
         on_change: Option<ChangeAction>,
         debounce: bool,
     },
-    ProfileSelected(String),
     SelectOption {
         key: String,
         option: String,
@@ -138,6 +158,8 @@ pub enum Message {
     SelectionFinished { key: String, previous: Option<String>, result: Result<(), String> },
     DragWindow,
     Tick,
+    ThemeLoaded(Option<(AppTheme, ThemeStamp)>),
+    ActionFinished { observed: bool, result: Result<(), String> },
     SliderApplied { key: String, result: Result<(), String> },
     CoreLoaded { key: &'static str, previous: Option<f32>, value: Option<f32>, changed_at: Option<Instant>, sunset_active: Option<bool> },
     ReloadConfig,
@@ -153,11 +175,16 @@ pub enum Message {
 
 pub struct CenterApp {
     pub config: AppConfig,
+    pub config_path: PathBuf,
+    pub config_override: Option<PathBuf>,
     pub theme: AppTheme,
+    pub theme_stamp: Option<ThemeStamp>,
+    pub theme_loading: bool,
     pub nav_stack: Vec<NavView>,
     pub sidebar_open: bool,
     pub search_open: bool,
     pub search_query: String,
+    search_cache: Option<(String, usize, Vec<CachedSearchHit>)>,
     pub loaded_pages: HashSet<usize>,
     pub toggle_states: HashMap<String, bool>,
     pub slider_values: HashMap<String, f32>,
@@ -165,14 +192,14 @@ pub struct CenterApp {
     pub dynamic_options: HashMap<String, Vec<String>>,
     pub service_states: HashMap<String, bool>,
     pub live_labels: HashMap<String, String>,
-    pub active_profile: String,
+    pub file_texts: HashMap<String, String>,
     pub hovered_item: Option<String>,
     search_highlight: Option<(Vec<usize>, Instant)>,
     pub active_slider: Option<String>,
     pub sunset_active: bool,
     pub core_loading: HashSet<String>,
     pub applying_sliders: HashSet<String>,
-    pub pending_sliders: HashMap<String, (f32, Option<ActionConfig>, Option<ItemConfig>)>,
+    pub pending_sliders: HashMap<String, (f32, Option<ActionConfig>, Option<ItemConfig>, SliderHint)>,
     pub deferred_sliders: HashMap<String, (f32, Option<ChangeAction>, Instant)>,
     // Readback grace is independent of each deferred edit's timer identity.
     pub slider_changed_at: HashMap<String, Instant>,
@@ -181,32 +208,61 @@ pub struct CenterApp {
     pub service_statuses: HashMap<String, ServiceStatus>,
     pub busy_controls: HashSet<String>,
     pub unavailable_controls: HashSet<String>,
+    pub active_actions: usize,
     pub control_generation: u64,
     pub controls_loading: Option<u64>,
     pub control_polled_at: HashMap<String, Instant>,
     pub polled_generation: Option<u64>,
     pub action_error: Option<String>,
+    pub status_notice: Option<(String, Instant)>,
     pub entry_values: HashMap<String, String>,
     pub editing_entries: HashSet<String>,
+    pub animation_now: Instant,
+    pub nav_transition: Option<NavTransition>,
+    pub sidebar_anim: FloatTransition,
+    pub search_anim: FloatTransition,
+    pub expander_anims: HashMap<String, FloatTransition>,
 }
 
 impl CenterApp {
     /// Build state and defer queries until the returned task runs.
     pub fn new(config: AppConfig, initial_page: Option<String>, initial_hover: Option<String>) -> (Self, Task<Message>) {
-        Self::initialize(config, initial_page, initial_hover, false)
+        Self::new_loaded(LoadedConfig { config, path: PathBuf::new() }, None, initial_page, initial_hover)
+    }
+
+    /// Build state from a resolved configuration without eager worker submission.
+    pub fn new_loaded(
+        loaded: LoadedConfig,
+        config_override: Option<PathBuf>,
+        initial_page: Option<String>,
+        initial_hover: Option<String>,
+    ) -> (Self, Task<Message>) {
+        Self::initialize(loaded, config_override, initial_page, initial_hover, false)
     }
 
     /// Start read-only queries before Iced initializes the compositor.
     pub fn boot(config: AppConfig, initial_page: Option<String>, initial_hover: Option<String>) -> (Self, Task<Message>) {
-        Self::initialize(config, initial_page, initial_hover, true)
+        Self::boot_loaded(LoadedConfig { config, path: PathBuf::new() }, None, initial_page, initial_hover)
+    }
+
+    /// Start read-only queries from a resolved configuration before compositor setup.
+    pub fn boot_loaded(
+        loaded: LoadedConfig,
+        config_override: Option<PathBuf>,
+        initial_page: Option<String>,
+        initial_hover: Option<String>,
+    ) -> (Self, Task<Message>) {
+        Self::initialize(loaded, config_override, initial_page, initial_hover, true)
     }
 
     fn initialize(
-        mut config: AppConfig,
+        loaded: LoadedConfig,
+        config_override: Option<PathBuf>,
         initial_page: Option<String>,
         initial_hover: Option<String>,
         eager: bool,
     ) -> (Self, Task<Message>) {
+        let mut config = loaded.config;
         expand_app_config_generators(&mut config);
         crate::renderer::trace_phase("generators-ready");
         let start_page = if let Some(ref target) = initial_page {
@@ -223,13 +279,20 @@ impl CenterApp {
             0
         };
 
+        let (theme, theme_stamp) = AppTheme::load_with_stamp();
+        let boot_now = Instant::now();
         let mut app = Self {
             config,
-            theme: AppTheme::load(),
+            config_path: loaded.path,
+            config_override,
+            theme,
+            theme_stamp,
+            theme_loading: false,
             nav_stack: vec![NavView::Root(start_page)],
             sidebar_open: true,
             search_open: false,
             search_query: String::new(),
+            search_cache: None,
             loaded_pages: HashSet::new(),
             toggle_states: HashMap::new(),
             slider_values: HashMap::new(),
@@ -237,7 +300,7 @@ impl CenterApp {
             dynamic_options: HashMap::new(),
             service_states: HashMap::new(),
             live_labels: HashMap::new(),
-            active_profile: "Balanced".to_string(),
+            file_texts: HashMap::new(),
             hovered_item: initial_hover,
             search_highlight: None,
             active_slider: None,
@@ -252,13 +315,20 @@ impl CenterApp {
             service_statuses: HashMap::new(),
             busy_controls: HashSet::new(),
             unavailable_controls: HashSet::new(),
+            active_actions: 0,
             control_generation: 0,
             controls_loading: None,
             control_polled_at: HashMap::new(),
             polled_generation: None,
             action_error: None,
+            status_notice: None,
             entry_values: HashMap::new(),
             editing_entries: HashSet::new(),
+            animation_now: boot_now,
+            nav_transition: None,
+            sidebar_anim: FloatTransition::settled(1.0, boot_now),
+            search_anim: FloatTransition::settled(0.0, boot_now),
+            expander_anims: HashMap::new(),
         };
 
         // LAZY LOADING: Only initialize active page on cold start!
@@ -336,6 +406,7 @@ impl CenterApp {
     }
 
     fn queue_slider(&mut self, key: String, value: f32, on_change: Option<ChangeAction>) -> Task<Message> {
+        let hint = classify_slider_action(&key, on_change.as_ref());
         let action = match on_change {
             Some(ChangeAction::Direct(action)) => {
                 let mut action = controls::with_value(&action, &value.to_string());
@@ -345,26 +416,64 @@ impl CenterApp {
                 }
                 Some(action)
             }
-            _ if key == "Night Light" => None,
+            _ if hint != SliderHint::Generic => None,
             _ if self.visible_items().iter().any(|item| controls::item_key(item) == key
                 && item.properties.persistence == "app" && !item.properties.key.is_empty()) => None,
             _ => return Task::none(),
         };
         let item = self.visible_items().into_iter().find(|item| controls::item_key(item) == key).cloned();
-        self.pending_sliders.insert(key.clone(), (value, action, item));
+        self.pending_sliders.insert(key.clone(), (value, action, item, hint));
         self.apply_pending_slider(key)
     }
 
     fn apply_pending_slider(&mut self, key: String) -> Task<Message> {
         if self.applying_sliders.contains(&key) { return Task::none(); }
-        let Some((value, action, item)) = self.pending_sliders.remove(&key) else { return Task::none(); };
+        let Some((value, action, item, hint)) = self.pending_sliders.remove(&key) else { return Task::none(); };
         self.applying_sliders.insert(key.clone());
-        let sunset = key == "Night Light";
-        worker::perform(move || {
-            if action.is_none() && sunset { sys::apply_sunset(value) }
-            else if let Some(item) = item { controls::set_scalar(&item, &value.to_string(), action.as_ref()) }
-            else if let Some(action) = action { controls::run_action(&action) }
-            else { Ok(()) }
+        worker::perform(move || match hint {
+            SliderHint::NativeSunset => sys::apply_sunset(value),
+            SliderHint::NativeVolume => sys::apply_volume(value),
+            SliderHint::NativeMicrophone => sys::apply_microphone_volume(value),
+            SliderHint::NativeBrightness => sys::apply_brightness(value),
+            SliderHint::DefaultVolumeAction => {
+                let Some(act) = action.as_ref() else {
+                    return sys::apply_volume(value);
+                };
+                controls::run_action(act)?;
+                if value.round() > 0.0 {
+                    sys::unmute_default_sink();
+                }
+                Ok(())
+            }
+            SliderHint::DefaultBrightnessAction => {
+                let Some(act) = action.as_ref() else {
+                    return sys::apply_brightness(value);
+                };
+                match controls::run_action(act) {
+                    Ok(()) => {
+                        if sys::has_ddc_brightness() {
+                            let _ = sys::apply_ddc_brightness(value);
+                        }
+                        Ok(())
+                    }
+                    Err(local_err) => {
+                        if sys::has_ddc_brightness() {
+                            sys::apply_ddc_brightness(value)
+                        } else {
+                            Err(local_err)
+                        }
+                    }
+                }
+            }
+            SliderHint::Generic => {
+                if let Some(item) = item {
+                    controls::set_scalar(&item, &value.to_string(), action.as_ref())
+                } else if let Some(action) = action {
+                    controls::run_action(&action)
+                } else {
+                    Ok(())
+                }
+            }
         }).map(move |result| Message::SliderApplied { key: key.clone(), result })
     }
 
@@ -386,32 +495,57 @@ impl CenterApp {
     pub fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::OpenSearchResult(location) => {
+                let prev_page = self.active_page_idx();
+                let was_subpage = self.nav_stack.len() > 1;
+                let target_has_subpage = !location.navigation.is_empty();
                 let pending = self.flush_deferred_sliders();
                 self.lazy_load_page(location.page);
                 self.nav_stack = vec![NavView::Root(location.page)];
                 for path in location.navigation {
-                    let sections = match self.nav_stack.last() {
-                        Some(NavView::SubPage { sections, .. }) => sections.as_slice(),
-                        _ => self.config.pages.get(location.page).map(|p| p.layout.as_slice()).unwrap_or(&[]),
+                    let next = {
+                        let sections = match self.nav_stack.last() {
+                            Some(NavView::SubPage { sections, .. }) => sections.as_slice(),
+                            _ => self.config.pages.get(location.page).map(|p| p.layout.as_slice()).unwrap_or(&[]),
+                        };
+                        navigation_at(sections, &path).map(|item| {
+                            let occurrence = navigation_occurrence(sections, item);
+                            (item.properties.title.clone(), occurrence, item.layout.clone())
+                        })
                     };
-                    let Some((title, sections)) = navigation_at(sections, &path).map(|item| (item.properties.title.clone(), item.layout.clone())) else { break; };
+                    let Some((title, occurrence, sections)) = next else { break; };
                     for section in &sections {
                         for item in &section.items {
                             collect_item_defaults(item, &mut self.slider_values, &mut self.toggle_states,
                                 &mut self.service_states, &mut self.selected_options);
                         }
                     }
-                    self.nav_stack.push(NavView::SubPage { parent_page: location.page, title, sections });
+                    self.nav_stack.push(NavView::SubPage { parent_page: location.page, title, occurrence, sections });
                 }
                 for key in location.expanders { self.toggle_states.insert(key, true); }
                 let started = Instant::now();
-                self.search_highlight = Some((location.path, started));
+                self.animation_now = self.animation_now.max(started);
+                // Snap search bar and expanders so LocateSearchTarget measures exact resting bounds.
+                self.search_anim.snap(0.0, self.animation_now);
+                self.expander_anims.clear();
+                if target_has_subpage {
+                    self.nav_transition = Some(NavTransition::start(NavDirection::Push, self.animation_now));
+                } else if location.page > prev_page {
+                    self.nav_transition = Some(NavTransition::start(NavDirection::PageDown, self.animation_now));
+                } else if location.page < prev_page {
+                    self.nav_transition = Some(NavTransition::start(NavDirection::PageUp, self.animation_now));
+                } else if was_subpage {
+                    self.nav_transition = Some(NavTransition::start(NavDirection::Pop, self.animation_now));
+                }
+                self.search_highlight = Some((location.path, self.animation_now));
                 self.search_query.clear();
+                self.search_cache = None;
                 self.search_open = false;
+                self.status_notice = None;
                 self.control_generation += 1;
+                let highlight_started = self.animation_now;
                 let reveal = iced_runtime::task::widget(LocateSearchTarget {
                     target: iced_core::widget::Id::new("search_target"), viewport: None, target_bounds: None,
-                }).map(move |offset| Message::SearchPositioned { started, offset });
+                }).map(move |offset| Message::SearchPositioned { started: highlight_started, offset });
                 Task::batch([pending, self.refresh_visible(), reveal])
             }
             Message::SearchPositioned { started, offset } => {
@@ -422,26 +556,50 @@ impl CenterApp {
                 }
                 Task::none()
             }
-            Message::SearchHighlightTick => {
-                if self.search_highlight.as_ref().is_some_and(|(_, time)| time.elapsed() >= Duration::from_millis(1200)) {
+            Message::AnimationFrame(now) => {
+                self.animation_now = self.animation_now.max(now);
+                let frame_now = self.animation_now;
+                if self
+                    .nav_transition
+                    .as_ref()
+                    .is_some_and(|anim| !anim.is_active(frame_now))
+                {
+                    self.nav_transition = None;
+                }
+                self.expander_anims.retain(|_, anim| anim.is_active(frame_now));
+                if self.search_highlight.as_ref().is_some_and(|(_, started)| {
+                    frame_now.saturating_duration_since(*started) >= Duration::from_millis(1200)
+                }) {
                     self.search_highlight = None;
                 }
                 Task::none()
             }
             Message::SelectPage(idx) => {
                 if idx < self.config.pages.len() {
+                    let prev_page = self.active_page_idx();
+                    let was_subpage = self.nav_stack.len() > 1;
                     let pending = self.flush_deferred_sliders();
                     self.lazy_load_page(idx);
                     self.nav_stack = vec![NavView::Root(idx)];
                     self.search_highlight = None;
                     self.search_query.clear();
+                    self.search_cache = None;
+                    self.status_notice = None;
+                    self.expander_anims.clear();
+                    if idx > prev_page {
+                        self.start_nav_transition(NavDirection::PageDown);
+                    } else if idx < prev_page {
+                        self.start_nav_transition(NavDirection::PageUp);
+                    } else if was_subpage {
+                        self.start_nav_transition(NavDirection::Pop);
+                    }
                     self.control_generation += 1;
                     return Task::batch([pending, self.refresh_visible()]);
                 }
                 Task::none()
             }
 
-            Message::PushSubPage { title, sections } => {
+            Message::PushSubPage { title, occurrence, sections } => {
                 self.search_highlight = None;
                 let pending = self.flush_deferred_sliders();
                 let parent = self.active_page_idx();
@@ -454,18 +612,26 @@ impl CenterApp {
                 self.nav_stack.push(NavView::SubPage {
                     parent_page: parent,
                     title,
+                    occurrence,
                     sections,
                 });
                 self.search_query.clear();
+                self.search_cache = None;
+                self.status_notice = None;
+                self.expander_anims.clear();
+                self.start_nav_transition(NavDirection::Push);
                 self.control_generation += 1;
                 Task::batch([pending, self.refresh_visible()])
             }
 
             Message::PopSubPage => {
                 self.search_highlight = None;
+                self.status_notice = None;
                 let pending = self.flush_deferred_sliders();
                 if self.nav_stack.len() > 1 {
                     self.nav_stack.pop();
+                    self.expander_anims.clear();
+                    self.start_nav_transition(NavDirection::Pop);
                 }
                 self.control_generation += 1;
                 Task::batch([pending, self.refresh_visible()])
@@ -473,15 +639,28 @@ impl CenterApp {
 
             Message::ToggleSidebar => {
                 self.sidebar_open = !self.sidebar_open;
+                let now = self.tick_animation_clock();
+                self.sidebar_anim.retarget(
+                    if self.sidebar_open { 1.0 } else { 0.0 },
+                    now,
+                    SIDEBAR_ANIM_DURATION,
+                );
                 Task::none()
             }
 
             Message::ToggleSearch => {
                 self.search_open = !self.search_open;
+                let now = self.tick_animation_clock();
+                self.search_anim.retarget(
+                    if self.search_open { 1.0 } else { 0.0 },
+                    now,
+                    SEARCH_ANIM_DURATION,
+                );
                 if self.search_open {
                     operation::focus("search_input")
                 } else {
                     self.search_query.clear();
+                    self.search_cache = None;
                     Task::none()
                 }
             }
@@ -489,12 +668,16 @@ impl CenterApp {
             Message::SearchChanged(q) => {
                 self.search_highlight = None;
                 self.search_query = q;
+                self.rebuild_search_cache();
                 Task::none()
             }
 
             Message::ClearSearch => {
                 self.search_query.clear();
+                self.search_cache = None;
                 self.search_open = false;
+                let now = self.tick_animation_clock();
+                self.search_anim.retarget(0.0, now, SEARCH_ANIM_DURATION);
                 Task::none()
             }
 
@@ -502,31 +685,72 @@ impl CenterApp {
 
             Message::ExecuteAction(action) => {
                 if self.closing { return Task::none(); }
+                self.status_notice = None;
                 if let ActionConfig::Redirect { page } = &action {
                     if let Some(index) = self.config.pages.iter().position(|p| &p.id == page) {
                         return self.update(Message::SelectPage(index));
                     }
-                } else if let Err(error) = controls::launch(&action) {
+                    return Task::none();
+                }
+                self.action_error = None;
+                if controls::is_observed_button_action(&action) {
+                    self.active_actions += 1;
+                    self.control_generation += 1;
+                    worker::perform(move || controls::run_action(&action))
+                        .map(|result| Message::ActionFinished { observed: true, result })
+                } else {
+                    worker::perform(move || controls::launch(&action))
+                        .map(|result| Message::ActionFinished { observed: false, result })
+                }
+            }
+
+            Message::ActionFinished { observed, result } => {
+                if observed {
+                    self.active_actions = self.active_actions.saturating_sub(1);
+                    self.control_generation += 1;
+                }
+                if let Err(error) = result {
                     self.action_error = Some(error);
                 }
-                Task::none()
+                if observed {
+                    self.finish_or_refresh()
+                } else {
+                    Task::none()
+                }
             }
 
             Message::ToggleItem { key, is_enabled, on_toggle } => {
                 if self.closing || self.busy_controls.contains(&key) { return Task::none(); }
+                self.status_notice = None;
                 let previous = self.toggle_states.get(&key).copied().unwrap_or(false);
                 let item = self.visible_items().into_iter().find(|i| controls::item_key(i) == key).cloned();
                 let Some(item) = item else {
                     let pending = self.flush_deferred_sliders();
+                    let now = self.tick_animation_clock();
+                    let current = self
+                        .expander_anims
+                        .get(&key)
+                        .map(|anim| anim.value(now))
+                        .unwrap_or(if previous { 1.0 } else { 0.0 });
+                    let mut anim = FloatTransition::settled(current, now);
+                    anim.retarget(
+                        if is_enabled { 1.0 } else { 0.0 },
+                        now,
+                        EXPANDER_ANIM_DURATION,
+                    );
+                    self.expander_anims.insert(key.clone(), anim);
                     self.toggle_states.insert(key.clone(), is_enabled);
                     self.control_generation += 1;
                     return Task::batch([pending, self.refresh_visible()]); // Local expander state.
                 };
-                self.toggle_states.insert(key.clone(), is_enabled);
+                let action = on_toggle.map(|pair| if is_enabled { pair.enabled } else { pair.disabled });
+                let launched = action.as_ref().is_some_and(controls::is_launch);
+                if !launched {
+                    self.toggle_states.insert(key.clone(), is_enabled);
+                }
                 self.busy_controls.insert(key.clone());
                 self.control_generation += 1;
                 self.action_error = None;
-                let action = on_toggle.map(|pair| if is_enabled { pair.enabled } else { pair.disabled });
                 worker::perform(move || {
                     controls::set_toggle(&item, is_enabled, action.as_ref())
                 }).map(move |result| Message::ToggleFinished { key: key.clone(), previous, result })
@@ -555,7 +779,13 @@ impl CenterApp {
             Message::ControlsLoaded { generation, slider_revision, snapshot } => {
                 crate::renderer::trace_phase("controls-ready");
                 if self.controls_loading == Some(generation) { self.controls_loading = None; }
-                if self.control_generation != generation { return self.refresh_controls(); }
+                if self.control_generation != generation {
+                    return if self.polled_generation != Some(self.control_generation) {
+                        self.refresh_controls()
+                    } else {
+                        Task::none()
+                    };
+                }
                 for (key, value) in snapshot.toggles {
                     if self.busy_controls.contains(&key) { continue; }
                     if let Some(value) = value {
@@ -573,12 +803,10 @@ impl CenterApp {
                 for (key, value) in snapshot.selections {
                     if self.busy_controls.contains(&key) { continue; }
                     if let Some(value) = value {
-                        if key == "Active Profile" { self.active_profile = value.clone(); }
                         self.selected_options.insert(key.clone(), value);
                         self.unavailable_controls.remove(&key);
                     } else {
                         self.selected_options.remove(&key);
-                        if key == "Active Profile" { self.active_profile.clear(); }
                         self.unavailable_controls.insert(key);
                     }
                 }
@@ -593,6 +821,13 @@ impl CenterApp {
                     for (key, value) in snapshot.sliders { self.sync_slider(&key, value); }
                 }
                 self.live_labels.extend(snapshot.labels);
+                for (path, text) in snapshot.file_texts {
+                    if let Some(value) = text {
+                        self.file_texts.insert(path, value);
+                    } else {
+                        self.file_texts.remove(&path);
+                    }
+                }
                 for (key, value) in snapshot.entries {
                     if !self.editing_entries.contains(&key) && !self.busy_controls.contains(&key) {
                         self.entry_values.insert(key, value);
@@ -609,6 +844,7 @@ impl CenterApp {
 
             Message::SubmitEntry { key, action } => {
                 if self.closing || self.busy_controls.contains(&key) { return Task::none(); }
+                self.status_notice = None;
                 let value = self.entry_values.get(&key).cloned().unwrap_or_default();
                 let action = action.map(|action| controls::with_value(&action, &value));
                 let Some(item) = self.visible_items().into_iter().find(|i| controls::item_key(i) == key).cloned() else { return Task::none(); };
@@ -635,6 +871,7 @@ impl CenterApp {
 
             Message::SliderChanged { key, value, on_change, debounce } => {
                 if self.closing { return Task::none(); }
+                self.status_notice = None;
                 self.active_slider = debounce.then(|| key.clone());
                 self.slider_values.insert(key.clone(), value);
                 self.slider_revision += 1;
@@ -676,28 +913,18 @@ impl CenterApp {
                 Task::none()
             }
 
-            Message::ProfileSelected(profile) => {
-                let action = self.visible_items().into_iter().find(|item| controls::item_key(item) == "Active Profile")
-                    .and_then(|item| match &item.on_change {
-                        Some(ChangeAction::Map(map)) => map.get(&profile).cloned(),
-                        Some(ChangeAction::Direct(action)) => Some(action.clone()),
-                        None => None,
-                    });
-                self.update(Message::SelectOption { key: "Active Profile".into(), option: profile, action })
-            }
-
             Message::SelectOption {
                 key,
                 option,
                 action,
             } => {
                 if self.closing || self.busy_controls.contains(&key) { return Task::none(); }
+                self.status_notice = None;
                 let Some(item) = self.visible_items().into_iter().find(|i| controls::item_key(i) == key).cloned() else { return Task::none(); };
                 let previous = self.selected_options.get(&key).cloned();
                 let launched = action.as_ref().is_some_and(controls::is_launch);
                 if !launched {
                     self.selected_options.insert(key.clone(), option.clone());
-                    if key == "Active Profile" { self.active_profile = option.clone(); }
                 }
                 self.busy_controls.insert(key.clone());
                 self.control_generation += 1;
@@ -711,7 +938,6 @@ impl CenterApp {
             Message::SelectionFinished { key, previous, result } => {
                 self.busy_controls.remove(&key);
                 if let Err(error) = result {
-                    if key == "Active Profile" { self.active_profile = previous.clone().unwrap_or_default(); }
                     if let Some(value) = previous { self.selected_options.insert(key.clone(), value); }
                     else { self.selected_options.remove(&key); }
                     self.action_error = Some(format!("{key}: {error}"));
@@ -723,6 +949,7 @@ impl CenterApp {
             Message::ToggleService { unit, scope } => {
                 let key = controls::service_key(&scope, &unit);
                 if self.closing || self.busy_controls.contains(&key) { return Task::none(); }
+                self.status_notice = None;
                 let previous = self.service_states.get(&key).copied().unwrap_or(false);
                 self.service_states.insert(key.clone(), !previous);
                 self.busy_controls.insert(key.clone());
@@ -738,9 +965,32 @@ impl CenterApp {
             Message::Tick => {
                 if self.closing { return Task::none(); }
 
-                // Dynamically sync theme palette with wallpaper
-                if let Some(theme) = AppTheme::load_generated() { self.theme = theme; }
-                Task::batch([self.refresh_core(), self.refresh_controls()])
+                if self
+                    .status_notice
+                    .as_ref()
+                    .is_some_and(|(_, created)| created.elapsed() >= Duration::from_secs(2))
+                {
+                    self.status_notice = None;
+                }
+
+                let mut tasks = vec![self.refresh_core(), self.refresh_controls()];
+                if !self.theme_loading {
+                    self.theme_loading = true;
+                    let stamp = self.theme_stamp.clone();
+                    tasks.push(worker::perform(move || {
+                        Message::ThemeLoaded(AppTheme::load_if_changed(stamp.as_ref()))
+                    }));
+                }
+                Task::batch(tasks)
+            }
+
+            Message::ThemeLoaded(loaded) => {
+                self.theme_loading = false;
+                if let Some((theme, stamp)) = loaded {
+                    self.theme = theme;
+                    self.theme_stamp = Some(stamp);
+                }
+                Task::none()
             }
 
             Message::SliderApplied { key, result } => {
@@ -789,25 +1039,158 @@ impl CenterApp {
 
             Message::ReloadConfig => {
                 if self.closing { return Task::none(); }
-                if let Some(theme) = AppTheme::load_generated() { self.theme = theme; }
+                if let Some((theme, stamp)) = AppTheme::load_if_changed(self.theme_stamp.as_ref()) {
+                    self.theme = theme;
+                    self.theme_stamp = Some(stamp);
+                }
                 let mut tasks = vec![];
-                match AppConfig::load() {
-                    Ok(mut cfg) => {
+                match AppConfig::load_resolved(self.config_override.as_deref()) {
+                    Ok(mut loaded) => {
                         let page_id = self.config.pages.get(self.active_page_idx()).map(|page| page.id.clone());
-                        let deferred = std::mem::take(&mut self.deferred_sliders);
-                        tasks.extend(deferred.into_iter().map(|(key, (value, action, _))| self.queue_slider(key, value, action)));
-                        expand_app_config_generators(&mut cfg);
-                        let index = page_id.and_then(|id| cfg.pages.iter().position(|page| page.id == id)).unwrap_or(0);
-                        self.search_highlight = None;
-                        self.config = cfg;
+                        let subpage_crumbs: Vec<(String, usize)> = self
+                            .nav_stack
+                            .iter()
+                            .filter_map(|view| match view {
+                                NavView::SubPage { title, occurrence, .. } => {
+                                    Some((title.clone(), *occurrence))
+                                }
+                                NavView::Root(_) => None,
+                            })
+                            .collect();
+
+                        // Flush deferred slider edits using old item metadata before swapping config.
+                        tasks.push(self.flush_deferred_sliders());
+
+                        expand_app_config_generators(&mut loaded.config);
+
+                        let (index, mut fell_back) = match page_id
+                            .as_deref()
+                            .and_then(|id| loaded.config.pages.iter().position(|page| page.id == id))
+                        {
+                            Some(idx) => (idx, false),
+                            None => (0, page_id.is_some()),
+                        };
+
+                        let mut new_nav_stack = if loaded.config.pages.is_empty() {
+                            vec![]
+                        } else {
+                            vec![NavView::Root(index)]
+                        };
+
+                        if !fell_back && !new_nav_stack.is_empty() {
+                            for (title, occurrence) in subpage_crumbs {
+                                let next = {
+                                    let current_sections = match new_nav_stack.last() {
+                                        Some(NavView::SubPage { sections, .. }) => sections.as_slice(),
+                                        _ => loaded
+                                            .config
+                                            .pages
+                                            .get(index)
+                                            .map(|p| p.layout.as_slice())
+                                            .unwrap_or(&[]),
+                                    };
+                                    find_navigation_subpage(current_sections, &title, occurrence).map(
+                                        |nav_item| NavView::SubPage {
+                                            parent_page: index,
+                                            title: nav_item.properties.title.clone(),
+                                            occurrence,
+                                            sections: nav_item.layout.clone(),
+                                        },
+                                    )
+                                };
+                                if let Some(view) = next {
+                                    new_nav_stack.push(view);
+                                } else {
+                                    fell_back = true;
+                                    break;
+                                }
+                            }
+                        }
+
+                        self.config = loaded.config;
+                        self.config_path = loaded.path;
+                        self.nav_stack = new_nav_stack;
+
+                        let slider_bounds = collect_slider_bounds(&self.config);
+                        self.slider_values.retain(|key, value| {
+                            let keep = self.applying_sliders.contains(key)
+                                || self.pending_sliders.contains_key(key)
+                                || self.core_loading.contains(key)
+                                || CORE_CONTROLS.contains(&key.as_str());
+                            if keep
+                                && let Some(&(min, max)) = slider_bounds.get(key)
+                            {
+                                *value = value.clamp(min, max);
+                            }
+                            keep
+                        });
+                        self.toggle_states.retain(|key, _| {
+                            key.starts_with("expander:") || self.busy_controls.contains(key)
+                        });
+                        self.selected_options
+                            .retain(|key, _| self.busy_controls.contains(key));
+                        self.service_states
+                            .retain(|key, _| self.busy_controls.contains(key));
+                        self.service_statuses
+                            .retain(|key, _| self.busy_controls.contains(key));
+                        self.entry_values
+                            .retain(|key, _| self.busy_controls.contains(key));
+                        self.editing_entries
+                            .retain(|key| self.busy_controls.contains(key));
+
                         self.dynamic_options.clear();
+                        self.live_labels.clear();
+                        self.file_texts.clear();
+                        self.unavailable_controls.clear();
+                        self.control_polled_at.clear();
                         self.loaded_pages.clear();
-                        self.nav_stack = vec![NavView::Root(index)];
+                        self.hovered_item = None;
+                        self.search_highlight = None;
+                        self.active_slider = None;
+                        self.expander_anims.clear();
+                        self.rebuild_search_cache();
+
                         self.lazy_load_page(self.active_page_idx());
+                        for view in &self.nav_stack {
+                            if let NavView::SubPage { sections, .. } = view {
+                                for section in sections {
+                                    for item in &section.items {
+                                        collect_item_defaults(
+                                            item,
+                                            &mut self.slider_values,
+                                            &mut self.toggle_states,
+                                            &mut self.service_states,
+                                            &mut self.selected_options,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+
                         self.control_generation += 1;
+                        self.slider_revision += 1;
+                        self.controls_loading = None;
+                        self.polled_generation = None;
                         self.action_error = None;
+                        self.status_notice = Some((
+                            format!("Reloaded {}", format_display_path(&self.config_path)),
+                            Instant::now(),
+                        ));
+
+                        if fell_back {
+                            self.start_nav_transition(NavDirection::Pop);
+                            tasks.push(operation::scroll_to(
+                                "page_content",
+                                operation::AbsoluteOffset { x: 0.0, y: 0.0 },
+                            ));
+                        } else {
+                            self.nav_transition = None;
+                        }
                     }
-                    Err(error) => { self.action_error = Some(format!("Reload: {error}")); }
+                    Err(error) => {
+                        self.status_notice = None;
+                        self.action_error = Some(format!("Reload: {error}"));
+                    }
                 }
                 tasks.push(self.refresh_visible());
                 Task::batch(tasks)
@@ -819,10 +1202,8 @@ impl CenterApp {
                 ..
             })) => {
                 if key == Key::Named(Named::Escape) {
-                    if !self.search_query.is_empty() {
-                        self.search_query.clear();
-                        self.search_open = false;
-                        return Task::none();
+                    if self.search_open || !self.search_query.is_empty() {
+                        return self.update(Message::ClearSearch);
                     }
                     if self.nav_stack.len() > 1 {
                         return self.update(Message::PopSubPage);
@@ -838,6 +1219,8 @@ impl CenterApp {
                     && matches!(key, Key::Character(ref c) if c == "f" || c == "F")
                 {
                     self.search_open = true;
+                    let now = self.tick_animation_clock();
+                    self.search_anim.retarget(1.0, now, SEARCH_ANIM_DURATION);
                     return operation::focus("search_input");
                 }
                 Task::none()
@@ -847,11 +1230,26 @@ impl CenterApp {
         }
     }
 
-    fn visible_items(&self) -> Vec<&ItemConfig> {
-        let sections = match self.nav_stack.last() {
+    fn current_sections(&self) -> &[SectionConfig] {
+        match self.nav_stack.last() {
             Some(NavView::SubPage { sections, .. }) => sections.as_slice(),
-            _ => self.config.pages.get(self.active_page_idx()).map(|p| p.layout.as_slice()).unwrap_or(&[]),
-        };
+            Some(NavView::Root(index)) => self
+                .config
+                .pages
+                .get(*index)
+                .map(|p| p.layout.as_slice())
+                .unwrap_or(&[]),
+            None => self
+                .config
+                .pages
+                .get(self.active_page_idx())
+                .map(|p| p.layout.as_slice())
+                .unwrap_or(&[]),
+        }
+    }
+
+    fn visible_items(&self) -> Vec<&ItemConfig> {
+        let sections = self.current_sections();
         fn collect<'a>(items: &'a [ItemConfig], states: &HashMap<String, bool>, output: &mut Vec<&'a ItemConfig>) {
             for item in items {
                 output.push(item);
@@ -878,8 +1276,24 @@ impl CenterApp {
         self.polled_generation = Some(generation);
         let now = Instant::now();
         let items = self.visible_items().into_iter().filter(|item| {
-            if !matches!(item.item_type.as_str(), "toggle" | "toggle_card" | "selection" |
-                "entry" | "secret" | "label" | "slider" | "spin" | "service" | "service_card") { return false; }
+            let has_file_text = !item.properties.button_text_file.is_empty();
+            if !has_file_text
+                && !matches!(
+                    item.item_type.as_str(),
+                    "toggle"
+                        | "toggle_card"
+                        | "selection"
+                        | "entry"
+                        | "secret"
+                        | "label"
+                        | "slider"
+                        | "spin"
+                        | "service"
+                        | "service_card"
+                )
+            {
+                return false;
+            }
             let key = if item.properties.service.is_empty() { controls::item_key(item) }
                 else { controls::service_key(&item.properties.scope, &item.properties.service) };
             if self.busy_controls.contains(&key) { return false; }
@@ -887,11 +1301,12 @@ impl CenterApp {
                 return false;
             }
             let interval = item.properties.interval.unwrap_or(
-                if item.properties.key.is_empty() && matches!(item.item_type.as_str(), "entry" | "secret" | "label") { 0 } else { 3 });
+                if !has_file_text && item.properties.key.is_empty() && matches!(item.item_type.as_str(), "entry" | "secret" | "label") { 0 } else { 3 });
             let poll_key = format!("{}:{key}", item.item_type);
-            if !force && self.control_polled_at.get(&poll_key).is_some_and(|last|
-                interval == 0 || now.duration_since(*last) < Duration::from_secs(interval)) { return false; }
-            true
+            force
+                || !self.control_polled_at.get(&poll_key).is_some_and(|last| {
+                    interval == 0 || now.duration_since(*last) < Duration::from_secs(interval)
+                })
         }).cloned().collect::<Vec<_>>();
         for item in &items {
             let key = if item.properties.service.is_empty() { controls::item_key(item) }
@@ -911,7 +1326,34 @@ impl CenterApp {
     }
 
     fn writes_finished(&self) -> bool {
-        self.applying_sliders.is_empty() && self.pending_sliders.is_empty() && self.busy_controls.is_empty()
+        self.applying_sliders.is_empty()
+            && self.pending_sliders.is_empty()
+            && self.busy_controls.is_empty()
+            && self.active_actions == 0
+    }
+
+    fn rebuild_search_cache(&mut self) {
+        if self.search_query.is_empty() {
+            self.search_cache = None;
+            return;
+        }
+        let (total, hits) = build_search_cache(&self.config, &self.search_query);
+        self.search_cache = Some((self.search_query.clone(), total, hits));
+    }
+
+    fn visible_controls_items<'a>(&self, section: &'a SectionConfig) -> Vec<&'a ItemConfig> {
+        section
+            .items
+            .iter()
+            .filter(|item| {
+                let key = if item.properties.key.is_empty() {
+                    &item.properties.title
+                } else {
+                    &item.properties.key
+                };
+                key != "Night Light" || self.sunset_active
+            })
+            .collect()
     }
 
     fn flush_deferred_sliders(&mut self) -> Task<Message> {
@@ -929,6 +1371,28 @@ impl CenterApp {
         let _ = Self::dismiss_channel().0.unbounded_send(());
     }
 
+    fn tick_animation_clock(&mut self) -> Instant {
+        let now = self.animation_now.max(Instant::now());
+        self.animation_now = now;
+        now
+    }
+
+    fn start_nav_transition(&mut self, direction: NavDirection) {
+        let now = self.tick_animation_clock();
+        self.nav_transition = Some(NavTransition::start(direction, now));
+    }
+
+    pub fn has_active_animations(&self) -> bool {
+        let now = self.animation_now;
+        self.nav_transition
+            .as_ref()
+            .is_some_and(|anim| anim.is_active(now))
+            || self.sidebar_anim.is_active(now)
+            || self.search_anim.is_active(now)
+            || self.expander_anims.values().any(|anim| anim.is_active(now))
+            || self.search_highlight.is_some()
+    }
+
     pub fn subscription(&self) -> Subscription<Message> {
         let events = iced::event::listen_with(|event, status, _| match (&status, &event) {
             (
@@ -941,32 +1405,22 @@ impl CenterApp {
             (iced::event::Status::Ignored, _) => Some(Message::EventOccurred(event)),
             _ => None,
         });
-        let highlight = if self.search_highlight.is_some() {
-            Subscription::run(Self::highlight_ticks)
-        } else { Subscription::none() };
+        let frames = if self.has_active_animations() {
+            iced::window::frames().map(Message::AnimationFrame)
+        } else {
+            Subscription::none()
+        };
         Subscription::batch([
             events,
             Subscription::run(Self::ticks),
-            highlight,
+            frames,
             Subscription::run(Self::dismiss_events),
         ])
     }
 
-    fn highlight_ticks() -> impl iced_futures::futures::Stream<Item = Message> {
-        iced_futures::futures::stream::unfold((), |()| async {
-            futures_timer::Delay::new(Duration::from_millis(33)).await;
-            Some((Message::SearchHighlightTick, ()))
-        })
-    }
-
     fn is_search_target(&self, item: &ItemConfig) -> bool {
         let Some((path, _)) = &self.search_highlight else { return false; };
-        let sections = match self.nav_stack.last() {
-            Some(NavView::SubPage { sections, .. }) => sections.as_slice(),
-            Some(NavView::Root(index)) => self.config.pages[*index].layout.as_slice(),
-            None => return false,
-        };
-        item_at(sections, path).is_some_and(|target| std::ptr::eq(target, item))
+        item_at(self.current_sections(), path).is_some_and(|target| std::ptr::eq(target, item))
     }
 
     fn control_id(&self, item: &ItemConfig) -> iced_core::widget::Id {
@@ -977,7 +1431,11 @@ impl CenterApp {
         if !self.is_search_target(item) { return 0.0; }
         self.search_highlight.as_ref().map_or(0.0, |(_, started)| {
             // Hold gently, then fade out over the final 350 ms.
-            ((1.2 - started.elapsed().as_secs_f32()) / 0.35).clamp(0.0, 1.0)
+            let elapsed = self
+                .animation_now
+                .saturating_duration_since(*started)
+                .as_secs_f32();
+            ((1.2 - elapsed) / 0.35).clamp(0.0, 1.0)
         })
     }
 
@@ -988,8 +1446,8 @@ impl CenterApp {
         })
     }
 
-    fn dismiss_channel() -> &'static (iced_futures::futures::channel::mpsc::UnboundedSender<()>, std::sync::Mutex<Option<iced_futures::futures::channel::mpsc::UnboundedReceiver<()>>>) {
-        static CHANNEL: std::sync::OnceLock<(iced_futures::futures::channel::mpsc::UnboundedSender<()>, std::sync::Mutex<Option<iced_futures::futures::channel::mpsc::UnboundedReceiver<()>>>)> = std::sync::OnceLock::new();
+    fn dismiss_channel() -> &'static DismissChannel {
+        static CHANNEL: std::sync::OnceLock<DismissChannel> = std::sync::OnceLock::new();
         CHANNEL.get_or_init(|| {
             let (tx, rx) = iced_futures::futures::channel::mpsc::unbounded();
             (tx, std::sync::Mutex::new(Some(rx)))
@@ -1016,31 +1474,32 @@ impl CenterApp {
 
     pub fn view<'a>(&'a self) -> Element<'a, Message> {
         let palette = self.theme;
+        let sidebar_factor = self.sidebar_anim.value(self.animation_now);
+        let sidebar_interactive = self.sidebar_anim.target() > 0.0;
+        let divider_width = if sidebar_factor > 0.01 { 1 } else { 0 };
+        let divider_alpha = 0.25 * sidebar_factor;
 
         row![
-            if self.sidebar_open {
-                self.view_sidebar()
-            } else {
-                container(Space::new().width(0).height(Length::Fill)).into()
-            },
-            if self.sidebar_open {
-                container(Space::new().width(1).height(Length::Fill)).style(move |_| {
-                    container::Style {
-                        background: Some(
-                            Color::from_rgba(
-                                palette.border.r,
-                                palette.border.g,
-                                palette.border.b,
-                                0.25,
-                            )
-                            .into(),
-                        ),
-                        ..Default::default()
-                    }
-                })
-            } else {
-                container(Space::new().width(0).height(0))
-            },
+            appearance::reveal_width(
+                self.view_sidebar(),
+                sidebar_factor,
+                sidebar_factor,
+                sidebar_interactive,
+            ),
+            container(Space::new().width(divider_width).height(Length::Fill)).style(move |_| {
+                container::Style {
+                    background: Some(
+                        Color::from_rgba(
+                            palette.border.r,
+                            palette.border.g,
+                            palette.border.b,
+                            divider_alpha,
+                        )
+                        .into(),
+                    ),
+                    ..Default::default()
+                }
+            }),
             self.view_main_column(),
         ]
         .width(Length::Fill)
@@ -1258,100 +1717,116 @@ impl CenterApp {
         .align_y(Vertical::Center)
         .padding([8, 18]);
 
-        let mut main_col = column![mouse_area(main_header).on_press(Message::DragWindow)];
-        if let Some(error) = &self.action_error {
-            main_col = main_col.push(container(text(error).size(12).color(palette.danger))
-                .padding([6, 18]).width(Length::Fill));
-        }
+        // Fixed 4-slot layout preserves widget Tree identity (Scrollable offset + TextInput focus)
+        // across banner updates, search reveals, and navigation transitions.
+        let banner: Element<'a, Message> = if let Some(error) = &self.action_error {
+            container(text(error).size(12).color(palette.danger))
+                .padding([6, 18])
+                .width(Length::Fill)
+                .into()
+        } else if let Some((notice, _)) = &self.status_notice {
+            container(text(notice).size(12).color(palette.accent))
+                .padding([6, 18])
+                .width(Length::Fill)
+                .into()
+        } else {
+            container(Space::new().width(0).height(0)).into()
+        };
 
-        // Search bar with auto-focus support and elegant capsule styling
-        if self.search_open || !self.search_query.is_empty() {
-            let search_icon = render_icon(
-                "search",
-                15.0,
-                if self.search_query.is_empty() {
-                    palette.fg_muted
-                } else {
-                    palette.accent
-                },
-            );
-
-            let search_input = text_input("Search controls, services, tools...", &self.search_query)
-                .id("search_input")
-                .on_input(Message::SearchChanged)
-                .padding([6, 6])
-                .size(13)
-                .style(move |_, _| text_input::Style {
-                    background: Color::TRANSPARENT.into(),
-                    border: Border::default(),
-                    icon: palette.fg_muted,
-                    placeholder: palette.fg_muted,
-                    value: palette.fg,
-                    selection: palette.accent,
-                });
-
-            let clear_btn = if !self.search_query.is_empty() {
-                button(render_icon("close", 13.0, palette.fg_muted))
-                    .on_press(Message::ClearSearch)
-                    .padding([4, 6])
-                    .style(move |_, status| button::Style {
-                        background: Some(
-                            if status == button::Status::Hovered {
-                                palette.card_hover.into()
-                            } else {
-                                Color::TRANSPARENT.into()
-                            },
-                        ),
-                        border: Border {
-                            radius: 6.0.into(),
-                            ..Default::default()
-                        },
-                        ..Default::default()
-                    })
+        let search_icon = render_icon(
+            "search",
+            15.0,
+            if self.search_query.is_empty() {
+                palette.fg_muted
             } else {
-                button(Space::new().width(0))
-                    .padding([0, 0])
-                    .style(|_, _| button::Style::default())
-            };
+                palette.accent
+            },
+        );
 
-            let inner_row = row![
-                search_icon,
-                search_input.width(Length::Fill),
-                clear_btn,
-            ]
-            .spacing(10)
-            .align_y(Vertical::Center)
-            .padding([4, 12]);
-
-            let search_bar = container(
-                container(inner_row)
-                    .style(move |_| container::Style {
-                        background: Some(palette.card_bg.into()),
-                        border: Border {
-                            color: if self.search_query.is_empty() {
-                                palette.border
-                            } else {
-                                palette.accent
-                            },
-                            width: 1.0,
-                            radius: 10.0.into(),
-                        },
-                        ..Default::default()
-                    })
-                    .width(Length::Fill)
-                    .max_width(560.0),
-            )
-            .width(Length::Fill)
-            .align_x(Horizontal::Center)
-            .padding(Padding {
-                top: 0.0,
-                right: 18.0,
-                bottom: 12.0,
-                left: 18.0,
+        let search_input = text_input("Search controls, services, tools...", &self.search_query)
+            .id("search_input")
+            .on_input(Message::SearchChanged)
+            .padding([6, 6])
+            .size(13)
+            .style(move |_, _| text_input::Style {
+                background: Color::TRANSPARENT.into(),
+                border: Border::default(),
+                icon: palette.fg_muted,
+                placeholder: palette.fg_muted,
+                value: palette.fg,
+                selection: palette.accent,
             });
 
-            main_col = main_col.push(search_bar);
-        }
+        let clear_btn = if !self.search_query.is_empty() {
+            button(render_icon("close", 13.0, palette.fg_muted))
+                .on_press(Message::ClearSearch)
+                .padding([4, 6])
+                .style(move |_, status| button::Style {
+                    background: Some(if status == button::Status::Hovered {
+                        palette.card_hover.into()
+                    } else {
+                        Color::TRANSPARENT.into()
+                    }),
+                    border: Border {
+                        radius: 6.0.into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                })
+        } else {
+            button(Space::new().width(0))
+                .padding([0, 0])
+                .style(|_, _| button::Style::default())
+        };
+
+        let inner_row = row![
+            search_icon,
+            search_input.width(Length::Fill),
+            clear_btn,
+        ]
+        .spacing(10)
+        .align_y(Vertical::Center)
+        .padding([4, 12]);
+
+        let search_bar = container(
+            container(inner_row)
+                .style(move |_| container::Style {
+                    background: Some(palette.card_bg.into()),
+                    border: Border {
+                        color: if self.search_query.is_empty() {
+                            palette.border
+                        } else {
+                            palette.accent
+                        },
+                        width: 1.0,
+                        radius: 10.0.into(),
+                    },
+                    ..Default::default()
+                })
+                .width(Length::Fill)
+                .max_width(560.0),
+        )
+        .width(Length::Fill)
+        .align_x(Horizontal::Center)
+        .padding(Padding {
+            top: 0.0,
+            right: 18.0,
+            bottom: 12.0,
+            left: 18.0,
+        });
+
+        let search_factor = if !self.search_query.is_empty() {
+            1.0
+        } else {
+            self.search_anim.value(self.animation_now)
+        };
+        let search_interactive = self.search_anim.target() > 0.0 || !self.search_query.is_empty();
+        let search_slot = appearance::reveal_height(
+            search_bar.into(),
+            search_factor,
+            search_factor,
+            search_interactive,
+        );
 
         let content = if !self.search_query.is_empty() {
             self.view_search_results()
@@ -1371,7 +1846,22 @@ impl CenterApp {
             }
         };
 
-        main_col = main_col.push(content);
+        let (nav_offset, nav_opacity) = if !self.search_query.is_empty() {
+            (iced::Vector::ZERO, 1.0)
+        } else {
+            self.nav_transition
+                .as_ref()
+                .map_or((iced::Vector::ZERO, 1.0), |anim| {
+                    anim.sample(self.animation_now)
+                })
+        };
+
+        let main_col = column![
+            mouse_area(main_header).on_press(Message::DragWindow),
+            banner,
+            search_slot,
+            appearance::slide_fade(content, nav_offset, nav_opacity),
+        ];
 
         container(main_col.width(Length::Fill).height(Length::Fill))
             .style(move |_| container::Style {
@@ -1398,21 +1888,37 @@ impl CenterApp {
 
     fn view_search_results<'a>(&'a self) -> Element<'a, Message> {
         let palette = self.theme;
-        let query = self.search_query.to_lowercase();
-        let hits = search_hits(&self.config, &query);
-        let total_hits = hits.len().min(50);
+        let fallback_cache;
+        let (total_all, hits): (usize, &[CachedSearchHit]) = match &self.search_cache {
+            Some((cached_q, total, cached_hits)) if cached_q == &self.search_query => {
+                (*total, cached_hits.as_slice())
+            }
+            _ => {
+                fallback_cache = build_search_cache(&self.config, &self.search_query);
+                (fallback_cache.0, fallback_cache.1.as_slice())
+            }
+        };
+
+        let resolved: Vec<(&ItemConfig, &CachedSearchHit)> = hits
+            .iter()
+            .filter_map(|hit| {
+                resolve_search_location(&self.config, &hit.location).map(|item| (item, hit))
+            })
+            .collect();
+        let hit_count = resolved.len();
         let mut results_box = column![].spacing(0);
-        let mut hit_count = 0;
-        for hit in hits.iter().take(50) {
-            hit_count += 1;
+        for (idx, (item, hit)) in resolved.into_iter().enumerate() {
             let item_view = self.view_item_row_rounded(
-                hit.item, &hit.breadcrumb, Some(hit.location.clone()), row_radius(hit_count - 1, total_hits),
+                item,
+                &hit.breadcrumb,
+                Some(hit.location.clone()),
+                row_radius(idx, hit_count),
             );
             results_box = results_box.push(item_view);
         }
         let header = container(
-            row![text(if hits.len() > hit_count {
-                format!("Showing {hit_count} of {} results for \"{}\"", hits.len(), self.search_query)
+            row![text(if total_all > hit_count {
+                format!("Showing {hit_count} of {total_all} results for \"{}\"", self.search_query)
             } else { format!("Found {hit_count} results for \"{}\"", self.search_query) })
                 .size(13)
                 .font(iced::Font {
@@ -1639,6 +2145,18 @@ impl CenterApp {
             return column![].into();
         }
 
+        let is_controls =
+            section.section_type == "controls" || section.properties.title == "Quick Controls";
+        let controls_items = if is_controls {
+            let visible = self.visible_controls_items(section);
+            if visible.is_empty() {
+                return column![].into();
+            }
+            Some(visible)
+        } else {
+            None
+        };
+
         // 2. Standard section with title and boxed-list container
         let mut sec_col = column![].spacing(8);
 
@@ -1659,15 +2177,9 @@ impl CenterApp {
                 .color(mix(palette.bg, palette.fg, 0.46)));
         }
 
-        // Special handling for Power Management (with PickList dropdown)
-        if section.properties.title == "Power Management" {
-            sec_col = sec_col.push(self.view_power_management_card(section));
-            return sec_col.into();
-        }
-
         // Slider groups use an explicit section type so titles remain editable.
-        if section.section_type == "controls" || section.properties.title == "Quick Controls" {
-            sec_col = sec_col.push(self.view_quick_controls_card(section));
+        if let Some(visible) = controls_items {
+            sec_col = sec_col.push(self.view_quick_controls_card(&visible));
             return sec_col.into();
         }
 
@@ -1725,21 +2237,24 @@ impl CenterApp {
         } else { !is_toggle || (self.toggle_states.contains_key(&key)
             && !self.busy_controls.contains(&key) && !self.unavailable_controls.contains(&key)) };
 
-        // Resolve title & button text mappings (e.g. Dusky "0" -> "Updated")
+        // Resolve title & button text mappings from worker-populated cache (zero UI-thread I/O)
         let mut display_title = item.properties.title.clone();
         let mut effective_style = item.properties.style.clone();
-        if !item.properties.button_text_file.is_empty() {
-            let expanded = expand_path(&item.properties.button_text_file);
-            if let Ok(content) = std::fs::read_to_string(expanded) {
-                let trimmed = content.trim();
-                if let Some(style) = item.properties.style_map.get(trimmed).or_else(|| item.properties.style_map.get("default")) {
-                    effective_style = style.clone();
-                }
-                if let Some(mapped) = item.properties.button_text_map.get(trimmed) {
-                    display_title = mapped.clone();
-                } else if let Some(def) = item.properties.button_text_map.get("default") {
-                    display_title = def.clone();
-                }
+        if !item.properties.button_text_file.is_empty()
+            && let Some(trimmed) = self.file_texts.get(&item.properties.button_text_file)
+        {
+            if let Some(style) = item
+                .properties
+                .style_map
+                .get(trimmed)
+                .or_else(|| item.properties.style_map.get("default"))
+            {
+                effective_style = style.clone();
+            }
+            if let Some(mapped) = item.properties.button_text_map.get(trimmed) {
+                display_title = mapped.clone();
+            } else if let Some(def) = item.properties.button_text_map.get("default") {
+                display_title = def.clone();
             }
         }
 
@@ -1848,14 +2363,16 @@ impl CenterApp {
         )
         .padding(0)
         .style(move |_, status| {
+            let active_state = matches!(status, button::Status::Hovered | button::Status::Pressed);
+            let is_pressed = status == button::Status::Pressed;
             let (bg, b_color) = if is_enabled {
-                if status == button::Status::Hovered {
+                if active_state {
                     (active_hover_bg, active_hover_bg)
                 } else {
                     (active_bg, active_bg)
                 }
             } else if is_destructive {
-                if status == button::Status::Hovered {
+                if active_state {
                     (
                         Color::from_rgb(
                             palette.card_hover.r + (palette.danger.r - palette.card_hover.r) * 0.04,
@@ -1868,7 +2385,7 @@ impl CenterApp {
                     (card_bg, border_color)
                 }
             } else if is_suggested {
-                if status == button::Status::Hovered {
+                if active_state {
                     (
                         Color::from_rgb(
                             palette.card_hover.r + (palette.accent.r - palette.card_hover.r) * 0.04,
@@ -1880,7 +2397,7 @@ impl CenterApp {
                 } else {
                     (card_bg, border_color)
                 }
-            } else if status == button::Status::Hovered {
+            } else if active_state {
                 (
                     palette.card_hover,
                     Color::from_rgba(palette.accent.r, palette.accent.g, palette.accent.b, 0.35),
@@ -1893,12 +2410,19 @@ impl CenterApp {
                 else { mix(palette.bg, card_bg, TILE_BACKGROUND_MIX) };
             let bg = if is_enabled { bg }
                 else { mix(palette.bg, bg, TILE_BACKGROUND_MIX) };
-            let (bg, b_color) = if status == button::Status::Hovered {
+            let (mut bg, b_color) = if active_state {
                 let strength = if is_enabled { ENABLED_TILE_HOVER_HIGHLIGHT_MIX }
                     else { TILE_HOVER_HIGHLIGHT_MIX };
                 (blend_hover(idle_bg, bg, strength), blend_hover(border_color, b_color, strength))
             } else { (bg, b_color) };
-            let shadow = if status == button::Status::Hovered {
+            if is_pressed {
+                bg = if is_enabled {
+                    mix(bg, Color::BLACK, 0.08)
+                } else {
+                    mix(bg, palette.accent, 0.04)
+                };
+            }
+            let shadow = if active_state {
                 // Add the same hover glow above each state's idle glow.
                 let alpha = TILE_GLOW_ALPHA * 1.2 + if is_enabled { TILE_GLOW_ALPHA } else { 0.0 };
                 iced::Shadow { color: Color { a: alpha, ..glow.color }, ..glow }
@@ -1922,146 +2446,28 @@ impl CenterApp {
     }
 
     // ---------------------------------------------------------------------------
-    // Power Management Card (Icon Badge + Interactive PickList Dropdown)
-    // ---------------------------------------------------------------------------
-
-    fn view_power_management_card<'a>(&'a self, section: &'a SectionConfig) -> Element<'a, Message> {
-        let palette = self.theme;
-        let is_hovered = self.hovered_item.as_deref() == Some("Active Profile");
-
-        let (icon_badge_bg, icon_badge_border, icon_color) = if is_hovered {
-            (
-                mix(mix(palette.card_bg, palette.accent, 0.08), mix(palette.card_hover, palette.accent, 0.12), ICON_HOVER_HIGHLIGHT_MIX),
-                Color { a: ICON_HOVER_HIGHLIGHT_MIX, ..mix(palette.card_bg, palette.accent, 0.18) },
-                palette.accent,
-            )
-        } else {
-            (
-                mix(palette.card_bg, palette.accent, 0.08),
-                Color::TRANSPARENT,
-                palette.accent,
-            )
-        };
-
-        // Left Icon Badge Box
-        let icon_badge = container(render_icon("power-profile-balanced-symbolic", 20.0, icon_color))
-            .width(36)
-            .height(36)
-            .align_x(Horizontal::Center)
-            .align_y(Vertical::Center)
-            .style(move |_| container::Style {
-                background: Some(icon_badge_bg.into()),
-                border: Border {
-                    color: icon_badge_border,
-                    width: 1.0,
-                    radius: 10.0.into(),
-                },
-                ..Default::default()
-            });
-
-        let text_info = column![
-            text("Active Profile")
-                .size(13)
-                .font(iced::Font {
-                    weight: Weight::Normal,
-                    ..iced::Font::with_name("Atkinson Hyperlegible")
-                })
-                .color(palette.fg),
-            text("Select performance mode")
-                .size(12)
-                .color(mix(palette.card_bg, palette.fg, if is_hovered { 0.46 + (0.55 - 0.46) * HOVER_HIGHLIGHT_MIX } else { 0.46 })),
-        ]
-        .spacing(2)
-        .width(Length::Fill);
-
-        // Interactive PickList Dropdown
-        let dropdown = pick_list(
-            &PROFILE_OPTIONS[..],
-            (!self.active_profile.is_empty()).then_some(self.active_profile.as_str()),
-            |selected| Message::ProfileSelected(selected.to_string()),
-        )
-        .placeholder("Unknown")
-        .padding([6, 12])
-        .text_size(12)
-        .style(move |_, status| pick_list::Style {
-            text_color: palette.fg,
-            placeholder_color: palette.fg_muted,
-            handle_color: palette.accent,
-            background: if matches!(
-                status,
-                pick_list::Status::Hovered | pick_list::Status::Opened { .. }
-            ) {
-                palette.card_hover.into()
-            } else {
-                palette.surface.into()
-            },
-            border: Border {
-                color: Color::from_rgba(palette.border.r, palette.border.g, palette.border.b, 0.30),
-                width: 1.0,
-                radius: 8.0.into(),
-            },
-        })
-        .menu_style(move |_| menu::Style {
-            background: palette.card_bg.into(),
-            border: Border {
-                color: Color::from_rgba(palette.border.r, palette.border.g, palette.border.b, 0.30),
-                width: 1.0,
-                radius: 8.0.into(),
-            },
-            selected_background: palette.accent.into(),
-            selected_text_color: palette.accent_fg,
-            text_color: palette.fg,
-            shadow: iced::Shadow::default(),
-        });
-
-        let row_content = row![icon_badge, text_info, dropdown]
-            .spacing(14)
-            .align_y(Vertical::Center);
-
-        let highlight = section.items.first().map_or(0.0, |item| self.search_highlight_strength(item));
-        let card_container = container(row_content)
-            .id(section.items.first().map_or_else(|| iced_core::widget::Id::new("control"), |item| self.control_id(item)))
-            .padding([12, 16])
-            .width(Length::Fill)
-            .style(move |_| search_highlight_style(container::Style {
-                background: Some(module_background(palette, is_hovered).into()),
-                border: Border {
-                    color: if is_hovered {
-                        Color { a: 0.20, ..palette.accent }
-                    } else {
-                        Color::TRANSPARENT
-                    },
-                    width: if is_hovered { 1.0 } else { 0.0 },
-                    radius: 14.0.into(),
-                },
-                shadow: iced::Shadow {
-                    color: Color::from_rgba(0.0, 0.0, 0.0, 0.35),
-                    offset: iced::Vector::new(0.0, 2.0),
-                    blur_radius: 8.0,
-                },
-                ..Default::default()
-            }, palette, highlight));
-
-        mouse_area(card_container)
-            .on_enter(Message::ItemEntered("Active Profile".to_string()))
-            .on_exit(Message::ItemExited("Active Profile".to_string()))
-            .into()
-    }
-
-    // ---------------------------------------------------------------------------
     // TOML Controls Card (Audio and Display on Home)
     // ---------------------------------------------------------------------------
 
-    fn view_quick_controls_card<'a>(&'a self, section: &'a SectionConfig) -> Element<'a, Message> {
+    fn view_quick_controls_card<'a>(&'a self, visible_items: &[&'a ItemConfig]) -> Element<'a, Message> {
         let palette = self.theme;
         let mut controls_col = column![].spacing(0);
-        let visible_items = section.items.iter().filter(|item| {
-            let key = if item.properties.key.is_empty() { &item.properties.title } else { &item.properties.key };
-            key != "Night Light" || self.sunset_active
-        });
-        let item_count = visible_items.clone().count();
+        let item_count = visible_items.len();
+        if item_count == 0 {
+            return column![].into();
+        }
 
-        for (index, item) in visible_items.enumerate() {
+        for (index, &item) in visible_items.iter().enumerate() {
+            if !matches!(item.item_type.as_str(), "slider" | "spin") {
+                controls_col = controls_col.push(self.view_item_row_rounded(
+                    item,
+                    "",
+                    None,
+                    row_radius(index, item_count),
+                ));
+                continue;
+            }
+
             let key = if !item.properties.key.is_empty() {
                 item.properties.key.clone()
             } else {
@@ -2563,7 +2969,7 @@ impl CenterApp {
                             palette.surface.into()
                         },
                         border: Border {
-                            color: palette.border,
+                            color: Color::from_rgba(palette.border.r, palette.border.g, palette.border.b, 0.30),
                             width: 1.0,
                             radius: 8.0.into(),
                         },
@@ -2571,7 +2977,7 @@ impl CenterApp {
                     .menu_style(move |_| menu::Style {
                         background: palette.card_bg.into(),
                         border: Border {
-                            color: palette.border,
+                            color: Color::from_rgba(palette.border.r, palette.border.g, palette.border.b, 0.30),
                             width: 1.0,
                             radius: 8.0.into(),
                         },
@@ -2653,18 +3059,21 @@ impl CenterApp {
                     let mut dyn_btn_text = String::new();
                     let mut dyn_style = String::new();
 
-                    if !item.properties.button_text_file.is_empty() {
-                        let expanded = expand_path(&item.properties.button_text_file);
-                        if let Ok(content) = std::fs::read_to_string(expanded) {
-                            let trimmed = content.trim();
-                            if let Some(mapped) = item.properties.button_text_map.get(trimmed) {
-                                dyn_btn_text = mapped.clone();
-                            } else if let Some(def) = item.properties.button_text_map.get("default") {
-                                dyn_btn_text = def.clone();
-                            }
-                            if let Some(s_mapped) = item.properties.style_map.get(trimmed).or_else(|| item.properties.style_map.get("default")) {
-                                dyn_style = s_mapped.clone();
-                            }
+                    if !item.properties.button_text_file.is_empty()
+                        && let Some(trimmed) = self.file_texts.get(&item.properties.button_text_file)
+                    {
+                        if let Some(mapped) = item.properties.button_text_map.get(trimmed) {
+                            dyn_btn_text = mapped.clone();
+                        } else if let Some(def) = item.properties.button_text_map.get("default") {
+                            dyn_btn_text = def.clone();
+                        }
+                        if let Some(s_mapped) = item
+                            .properties
+                            .style_map
+                            .get(trimmed)
+                            .or_else(|| item.properties.style_map.get("default"))
+                        {
+                            dyn_style = s_mapped.clone();
                         }
                     }
 
@@ -2747,9 +3156,11 @@ impl CenterApp {
         } else if item.item_type == "navigation" {
             let sub_sections = item.layout.clone();
             let sub_title = title.clone();
+            let occurrence = navigation_occurrence(self.current_sections(), item);
             area = area
                 .on_press(Message::PushSubPage {
                     title: sub_title,
+                    occurrence,
                     sections: sub_sections,
                 })
                 .interaction(mouse::Interaction::Pointer);
@@ -2792,8 +3203,17 @@ impl CenterApp {
 
         let expander_key = format!("expander:{}", key);
         let is_expanded = self.toggle_states.get(&expander_key).copied().unwrap_or(false);
+        let exp_factor = self
+            .expander_anims
+            .get(&expander_key)
+            .map(|anim| anim.value(self.animation_now))
+            .unwrap_or(if is_expanded { 1.0 } else { 0.0 });
 
-        if from_page.is_none() && item.item_type == "expander" && is_expanded && !item.items.is_empty() {
+        if from_page.is_none()
+            && item.item_type == "expander"
+            && (is_expanded || exp_factor > 0.0)
+            && !item.items.is_empty()
+        {
             let mut sub_col = column![].spacing(0);
             for sub_item in &item.items {
                 sub_col = sub_col.push(
@@ -2805,7 +3225,9 @@ impl CenterApp {
                     }),
                 );
             }
-            column![area, sub_col].into()
+            let revealed =
+                appearance::reveal_height(sub_col.into(), exp_factor, exp_factor, is_expanded);
+            column![area, revealed].into()
         } else {
             area.into()
         }
@@ -2872,9 +3294,144 @@ fn navigation_at<'a>(sections: &'a [SectionConfig], path: &[usize]) -> Option<&'
     item_at(sections, path).filter(|item| item.item_type == "navigation")
 }
 
-fn search_hits<'a>(config: &'a AppConfig, query: &str) -> Vec<SearchHit<'a>> {
-    fn visit<'a>(items: &'a [ItemConfig], breadcrumb: &str, location: &SearchLocation,
-        path: &[usize], query: &str, hits: &mut Vec<SearchHit<'a>>) {
+fn navigation_occurrence(sections: &[SectionConfig], target: &ItemConfig) -> usize {
+    fn visit(items: &[ItemConfig], target: &ItemConfig, seen: &mut usize) -> bool {
+        for item in items {
+            if std::ptr::eq(item, target) {
+                return true;
+            }
+            if item.item_type == "navigation" && item.properties.title == target.properties.title {
+                *seen += 1;
+            }
+            if visit(&item.items, target, seen) {
+                return true;
+            }
+        }
+        false
+    }
+    let mut seen = 0;
+    for section in sections {
+        if visit(&section.items, target, &mut seen) {
+            return seen;
+        }
+    }
+    0
+}
+
+fn find_navigation_subpage<'a>(
+    sections: &'a [SectionConfig],
+    title: &str,
+    occurrence: usize,
+) -> Option<&'a ItemConfig> {
+    fn visit<'a>(
+        items: &'a [ItemConfig],
+        title: &str,
+        seen: &mut usize,
+        occurrence: usize,
+    ) -> Option<&'a ItemConfig> {
+        for item in items {
+            if item.item_type == "navigation" && item.properties.title == title {
+                if *seen == occurrence {
+                    return Some(item);
+                }
+                *seen += 1;
+            }
+            if let Some(found) = visit(&item.items, title, seen, occurrence) {
+                return Some(found);
+            }
+        }
+        None
+    }
+    let mut seen = 0;
+    for section in sections {
+        if let Some(found) = visit(&section.items, title, &mut seen, occurrence) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn collect_slider_bounds(config: &AppConfig) -> HashMap<String, (f32, f32)> {
+    fn visit(items: &[ItemConfig], bounds: &mut HashMap<String, (f32, f32)>) {
+        for item in items {
+            if matches!(item.item_type.as_str(), "slider" | "spin") {
+                let min = item.properties.min.unwrap_or(0.0) as f32;
+                let max = item.properties.max.unwrap_or(100.0) as f32;
+                bounds.insert(controls::item_key(item), (min, max));
+            }
+            visit(&item.items, bounds);
+            for section in &item.layout {
+                visit(&section.items, bounds);
+            }
+        }
+    }
+    let mut bounds = HashMap::new();
+    for page in &config.pages {
+        for section in &page.layout {
+            visit(&section.items, &mut bounds);
+        }
+    }
+    bounds
+}
+
+fn format_display_path(path: &std::path::Path) -> String {
+    if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+        let home_path = PathBuf::from(home);
+        if home_path.is_absolute()
+            && let Ok(rel) = path.strip_prefix(&home_path)
+        {
+            return format!("~/{}", rel.display());
+        }
+    }
+    path.display().to_string()
+}
+
+fn classify_slider_action(key: &str, on_change: Option<&ChangeAction>) -> SliderHint {
+    match on_change {
+        None => match key {
+            "Volume" => SliderHint::NativeVolume,
+            "Microphone" => SliderHint::NativeMicrophone,
+            "Brightness" => SliderHint::NativeBrightness,
+            "Night Light" => SliderHint::NativeSunset,
+            _ => SliderHint::Generic,
+        },
+        Some(ChangeAction::Direct(ActionConfig::Exec {
+            command,
+            argv,
+            terminal: false,
+            requires_root: false,
+            ..
+        })) if argv.is_empty() => match (key, command.trim()) {
+            ("Brightness", "brightnessctl set {value}%") => SliderHint::DefaultBrightnessAction,
+            ("Volume", "wpctl set-volume @DEFAULT_AUDIO_SINK@ {value}%") => {
+                SliderHint::DefaultVolumeAction
+            }
+            _ => SliderHint::Generic,
+        },
+        _ => SliderHint::Generic,
+    }
+}
+
+fn resolve_search_location<'a>(
+    config: &'a AppConfig,
+    location: &SearchLocation,
+) -> Option<&'a ItemConfig> {
+    let mut sections = config.pages.get(location.page)?.layout.as_slice();
+    for nav_path in &location.navigation {
+        sections = navigation_at(sections, nav_path)?.layout.as_slice();
+    }
+    item_at(sections, &location.path)
+}
+
+fn build_search_cache(config: &AppConfig, raw_query: &str) -> (usize, Vec<CachedSearchHit>) {
+    fn visit(
+        items: &[ItemConfig],
+        breadcrumb: &str,
+        location: &SearchLocation,
+        path: &[usize],
+        query: &str,
+        hits: &mut Vec<CachedSearchHit>,
+    ) {
         for (index, item) in items.iter().enumerate() {
             let mut item_path = path.to_vec();
             item_path.push(index);
@@ -2882,7 +3439,11 @@ fn search_hits<'a>(config: &'a AppConfig, query: &str) -> Vec<SearchHit<'a>> {
             target.path = item_path.clone();
             let score = search_score(item, query);
             if score > 0 {
-                hits.push(SearchHit { item, breadcrumb: breadcrumb.into(), location: target.clone(), score });
+                hits.push(CachedSearchHit {
+                    breadcrumb: breadcrumb.into(),
+                    location: target.clone(),
+                    score,
+                });
             }
             let breadcrumb = format!("{breadcrumb} › {}", item.properties.title);
             if item.item_type == "navigation" {
@@ -2897,15 +3458,23 @@ fn search_hits<'a>(config: &'a AppConfig, query: &str) -> Vec<SearchHit<'a>> {
             visit(&item.items, &breadcrumb, &target, &item_path, query, hits);
         }
     }
-    let mut hits = vec![];
+    let query = raw_query.to_lowercase();
+    let mut hits = Vec::new();
     for (page, config) in config.pages.iter().enumerate() {
-        let location = SearchLocation { page, navigation: vec![], expanders: vec![], path: vec![] };
+        let location = SearchLocation {
+            page,
+            navigation: vec![],
+            expanders: vec![],
+            path: vec![],
+        };
         for (section, layout) in config.layout.iter().enumerate() {
-            visit(&layout.items, &config.title, &location, &[section], query, &mut hits);
+            visit(&layout.items, &config.title, &location, &[section], &query, &mut hits);
         }
     }
     hits.sort_by_key(|hit| std::cmp::Reverse(hit.score));
-    hits
+    let total = hits.len();
+    hits.truncate(50);
+    (total, hits)
 }
 
 fn search_score(item: &ItemConfig, query: &str) -> u32 {
@@ -3025,6 +3594,7 @@ fn slider_tint(palette: AppTheme, key: &str) -> Color {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_modern_slider<'a>(
     palette: AppTheme,
     tint: Color,
@@ -3285,10 +3855,13 @@ fn collect_item_defaults(
         sliders.entry(key.clone()).or_insert(def);
     }
 
-    if matches!(item.item_type.as_str(), "toggle" | "toggle_card") && item.properties.state_command.is_empty() {
-        let value = std::fs::read_to_string(controls::settings_dir().join(&key)).ok()
-            .and_then(|raw| controls::parse_bool(&raw)).unwrap_or(false) ^ item.properties.key_inverse;
-        toggles.entry(key.clone()).or_insert(value);
+    // Pure in-memory toggles (no state_command and no backing setting file) start immediately;
+    // file-backed and command-backed toggles populate asynchronously via controls::query().
+    if matches!(item.item_type.as_str(), "toggle" | "toggle_card")
+        && item.properties.state_command.is_empty()
+        && item.properties.key.is_empty()
+    {
+        toggles.entry(key.clone()).or_insert(item.properties.key_inverse);
     }
 
     if !item.properties.service.is_empty() {
@@ -3606,40 +4179,224 @@ fn to_pretty_title(s: &str) -> String {
         .join(" ")
 }
 
-fn substitute_item_vars(item: &mut ItemConfig, vars: &HashMap<String, String>) {
-    // Walk the schema so nested layouts, buttons, services and value sources
-    // receive substitution too. Inserted names are never re-expanded.
-    fn visit(value: &mut serde_json::Value, vars: &[(String, &str)]) {
-        match value {
-            serde_json::Value::String(text) => {
-                let raw = std::mem::take(text);
-                let mut rest = raw.as_str();
-                while !rest.is_empty() {
-                    let replacement = vars.iter().find_map(|(token, value)|
-                        rest.starts_with(token).then_some((token.len(), *value)));
-                    if let Some((length, value)) = replacement {
-                        text.push_str(value);
-                        rest = &rest[length..];
-                    } else {
-                        let ch = rest.chars().next().unwrap();
-                        text.push(ch);
-                        rest = &rest[ch.len_utf8()..];
-                    }
-                }
-            }
-            serde_json::Value::Array(values) => {
-                for value in values { visit(value, vars); }
-            }
-            serde_json::Value::Object(fields) => {
-                for value in fields.values_mut() { visit(value, vars); }
-            }
-            _ => (),
+fn substitute_string(text: &mut String, tokens: &[(String, &str)]) {
+    if !text.contains('{') {
+        return;
+    }
+    let raw = std::mem::take(text);
+    let mut rest = raw.as_str();
+    while !rest.is_empty() {
+        let replacement = tokens
+            .iter()
+            .find_map(|(token, value)| rest.starts_with(token).then_some((token.len(), *value)));
+        if let Some((length, value)) = replacement {
+            text.push_str(value);
+            rest = &rest[length..];
+        } else {
+            let ch = rest.chars().next().unwrap();
+            text.push(ch);
+            rest = &rest[ch.len_utf8()..];
         }
     }
-    let mut value = serde_json::to_value(&*item).expect("configuration is serializable");
-    let tokens: Vec<_> = vars.iter().map(|(key, value)| (format!("{{{key}}}"), value.as_str())).collect();
-    visit(&mut value, &tokens);
-    *item = serde_json::from_value(value).expect("substitution preserves configuration types");
+}
+
+fn substitute_action(action: &mut ActionConfig, tokens: &[(String, &str)]) {
+    match action {
+        ActionConfig::Reload => (),
+        ActionConfig::Exec {
+            command,
+            argv,
+            expanded_argv: _,
+            terminal: _,
+            requires_root: _,
+            mode,
+            timeout: _,
+        } => {
+            substitute_string(command, tokens);
+            for arg in argv {
+                substitute_string(arg, tokens);
+            }
+            substitute_string(mode, tokens);
+        }
+        ActionConfig::Argv {
+            argv,
+            expanded_argv: _,
+            terminal: _,
+            requires_root: _,
+            mode,
+            timeout: _,
+        } => {
+            for arg in argv {
+                substitute_string(arg, tokens);
+            }
+            substitute_string(mode, tokens);
+        }
+        ActionConfig::Redirect { page } => substitute_string(page, tokens),
+    }
+}
+
+fn substitute_properties(props: &mut ItemProperties, tokens: &[(String, &str)]) {
+    let ItemProperties {
+        title,
+        description,
+        icon,
+        message,
+        key,
+        key_inverse: _,
+        save_as_int: _,
+        style,
+        button_text,
+        button_text_file,
+        badge_file,
+        button_text_map,
+        style_map,
+        options_map,
+        options,
+        min: _,
+        max: _,
+        step: _,
+        default: _,
+        state_command,
+        value_command,
+        options_command,
+        interval: _,
+        persistence,
+        path,
+        glob,
+        recursive: _,
+        sort,
+        service,
+        scope,
+        toast,
+        debounce: _,
+        compact: _,
+        center_title: _,
+        show_label: _,
+        buttons,
+    } = props;
+
+    for field in [
+        title,
+        description,
+        icon,
+        message,
+        key,
+        style,
+        button_text,
+        button_text_file,
+        badge_file,
+        state_command,
+        value_command,
+        options_command,
+        persistence,
+        path,
+        glob,
+        sort,
+        service,
+        scope,
+        toast,
+    ] {
+        substitute_string(field, tokens);
+    }
+    for map in [button_text_map, style_map, options_map] {
+        for value in map.values_mut() {
+            substitute_string(value, tokens);
+        }
+    }
+    for opt in options {
+        substitute_string(opt, tokens);
+    }
+    for ButtonProperty {
+        title,
+        icon,
+        style,
+        on_press,
+    } in buttons
+    {
+        substitute_string(title, tokens);
+        substitute_string(icon, tokens);
+        substitute_string(style, tokens);
+        if let Some(action) = on_press {
+            substitute_action(action, tokens);
+        }
+    }
+}
+
+fn substitute_section(section: &mut SectionConfig, tokens: &[(String, &str)]) {
+    let SectionConfig {
+        section_type,
+        properties,
+        items,
+    } = section;
+    substitute_string(section_type, tokens);
+    substitute_properties(properties, tokens);
+    for child in items {
+        substitute_item_with_tokens(child, tokens);
+    }
+}
+
+fn substitute_item_with_tokens(item: &mut ItemConfig, tokens: &[(String, &str)]) {
+    let ItemConfig {
+        item_type,
+        properties,
+        on_press,
+        on_toggle,
+        on_change,
+        on_action,
+        value,
+        items,
+        layout,
+        item_template,
+    } = item;
+
+    substitute_string(item_type, tokens);
+    substitute_properties(properties, tokens);
+    if let Some(action) = on_press {
+        substitute_action(action, tokens);
+    }
+    if let Some(ToggleActionPair { enabled, disabled }) = on_toggle {
+        substitute_action(enabled, tokens);
+        substitute_action(disabled, tokens);
+    }
+    if let Some(change) = on_change {
+        match change {
+            ChangeAction::Direct(action) => substitute_action(action, tokens),
+            ChangeAction::Map(map) => {
+                for action in map.values_mut() {
+                    substitute_action(action, tokens);
+                }
+            }
+        }
+    }
+    if let Some(action) = on_action {
+        substitute_action(action, tokens);
+    }
+    if let Some(val) = value {
+        match val {
+            ValueConfig::Exec { command } => substitute_string(command, tokens),
+            ValueConfig::File { path } => substitute_string(path, tokens),
+            ValueConfig::System { key } => substitute_string(key, tokens),
+            ValueConfig::Static { text } => substitute_string(text, tokens),
+        }
+    }
+    for child in items {
+        substitute_item_with_tokens(child, tokens);
+    }
+    for section in layout {
+        substitute_section(section, tokens);
+    }
+    if let Some(template) = item_template {
+        substitute_item_with_tokens(template, tokens);
+    }
+}
+
+fn substitute_item_vars(item: &mut ItemConfig, vars: &HashMap<String, String>) {
+    // Exhaustive typed walk across all config fields; inserted names are never re-expanded.
+    let tokens: Vec<_> = vars
+        .iter()
+        .map(|(key, value)| (format!("{{{key}}}"), value.as_str()))
+        .collect();
+    substitute_item_with_tokens(item, &tokens);
 }
 
 #[cfg(test)]
@@ -3770,7 +4527,7 @@ mod tests {
         }
         assert!(views.len() >= 27);
         for (title, sections) in views {
-            let _ = app.update(Message::PushSubPage { title, sections });
+            let _ = app.update(Message::PushSubPage { title, occurrence: 0, sections });
             let _ = app.view();
             let _ = app.update(Message::PopSubPage);
         }
@@ -3781,15 +4538,21 @@ mod tests {
     #[test]
     fn search_reaches_nested_controls_and_opens_their_expanders() {
         let config = AppConfig::load_from_path(&PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("dusky_config.toml")).unwrap();
-        let hits = search_hits(&config, "Active Waybar");
-        assert_eq!(hits[0].item.properties.title, "Active Waybar");
+        let (_, hits) = build_search_cache(&config, "Active Waybar");
+        assert_eq!(
+            resolve_search_location(&config, &hits[0].location)
+                .unwrap()
+                .properties
+                .title,
+            "Active Waybar"
+        );
         assert!(!hits[0].location.navigation.is_empty());
         let location = hits[0].location.clone();
         let (mut app, _initial) = CenterApp::new(config, None, None);
         let _ = app.update(Message::OpenSearchResult(location));
         assert!(app.visible_items().iter().any(|item| item.properties.title == "Active Waybar"));
         let config: AppConfig = toml::from_str("[[pages]]\nid='fixture'\ntitle='Fixture'\n[[pages.layout]]\ntype='section'\n[[pages.layout.items]]\ntype='expander'\n[pages.layout.items.properties]\ntitle='Group'\n[[pages.layout.items.items]]\ntype='label'\n[pages.layout.items.items.properties]\ntitle='Nested Target'\n[pages.layout.items.items.value]\ntype='static'\ntext='ok'").unwrap();
-        let location = search_hits(&config, "target")[0].location.clone();
+        let location = build_search_cache(&config, "target").1[0].location.clone();
         let (mut app, _initial) = CenterApp::new(config, None, None);
         assert_eq!(app.visible_items().len(), 1);
         let _ = app.update(Message::OpenSearchResult(location));
@@ -3800,7 +4563,7 @@ mod tests {
     #[test]
     fn search_highlight_identifies_duplicate_rows_and_expires_independently_of_hover() {
         let config: AppConfig = toml::from_str("[[pages]]\nid='fixture'\ntitle='Fixture'\n[[pages.layout]]\ntype='section'\n[[pages.layout.items]]\ntype='label'\n[pages.layout.items.properties]\ntitle='Target'\n[[pages.layout.items]]\ntype='expander'\n[pages.layout.items.properties]\ntitle='Group'\n[[pages.layout.items.items]]\ntype='label'\n[pages.layout.items.items.properties]\ntitle='Target'").unwrap();
-        let location = search_hits(&config, "Target")[1].location.clone();
+        let location = build_search_cache(&config, "Target").1[1].location.clone();
         let (mut app, _initial) = CenterApp::new(config, None, None);
         let _ = app.update(Message::OpenSearchResult(location.clone()));
         let selected = &app.config.pages[0].layout[0].items[1].items[0];
@@ -3810,11 +4573,11 @@ mod tests {
         let _ = app.update(Message::ItemEntered("Other".into()));
         let _ = app.update(Message::ItemExited("Other".into()));
         assert!(app.search_highlight.is_some());
-        app.search_highlight.as_mut().unwrap().1 = Instant::now() - Duration::from_millis(1100);
+        let started = app.search_highlight.as_ref().unwrap().1;
+        let _ = app.update(Message::AnimationFrame(started + Duration::from_millis(1100)));
         let strength = app.search_highlight_strength(&app.config.pages[0].layout[0].items[1].items[0]);
         assert!(strength > 0.0 && strength < 0.4);
-        app.search_highlight.as_mut().unwrap().1 = Instant::now() - Duration::from_millis(1300);
-        let _ = app.update(Message::SearchHighlightTick);
+        let _ = app.update(Message::AnimationFrame(started + Duration::from_millis(1300)));
         assert!(app.search_highlight.is_none());
         let _ = app.update(Message::OpenSearchResult(location));
         let started = app.search_highlight.as_ref().unwrap().1;
@@ -3865,11 +4628,16 @@ mod tests {
         // No hardware queries or action launches: exercise the actual update loop.
         let mut app = CenterApp {
             config: AppConfig { pages: vec![] },
+            config_path: PathBuf::new(),
+            config_override: None,
             theme: AppTheme::default(),
+            theme_stamp: None,
+            theme_loading: false,
             nav_stack: vec![],
             sidebar_open: true,
             search_open: false,
             search_query: String::new(),
+            search_cache: None,
             loaded_pages: HashSet::new(),
             toggle_states: HashMap::new(),
             slider_values: HashMap::from([("Microphone".into(), 80.0)]),
@@ -3877,7 +4645,7 @@ mod tests {
             dynamic_options: HashMap::new(),
             service_states: HashMap::new(),
             live_labels: HashMap::new(),
-            active_profile: String::new(),
+            file_texts: HashMap::new(),
             hovered_item: None,
             search_highlight: None,
             active_slider: Some("Microphone".into()),
@@ -3892,13 +4660,20 @@ mod tests {
             service_statuses: HashMap::new(),
             busy_controls: HashSet::new(),
             unavailable_controls: HashSet::new(),
+            active_actions: 0,
             control_generation: 0,
             controls_loading: None,
             control_polled_at: HashMap::new(),
             polled_generation: None,
             action_error: None,
+            status_notice: None,
             entry_values: HashMap::new(),
             editing_entries: HashSet::new(),
+            animation_now: Instant::now(),
+            nav_transition: None,
+            sidebar_anim: FloatTransition::settled(1.0, Instant::now()),
+            search_anim: FloatTransition::settled(0.0, Instant::now()),
+            expander_anims: HashMap::new(),
         };
         app.sync_slider("Microphone", 50.0);
         assert_eq!(app.slider_values["Microphone"], 80.0);
@@ -3919,10 +4694,17 @@ mod tests {
         let changed_at = Instant::now();
         app.deferred_sliders.insert("Microphone".into(), (80.0, None, changed_at));
         app.slider_changed_at.insert("Microphone".into(), changed_at);
-        let _ = app.update(Message::SliderSettled {
+        let settled = app.update(Message::SliderSettled {
             key: "Microphone".into(), value: 80.0, on_change: None, changed_at,
         });
+        assert_eq!(settled.units(), 1, "native Microphone slider must dispatch a write on settle");
         assert_eq!(app.active_slider, None);
+        assert!(app.applying_sliders.contains("Microphone"));
+        // Stale readbacks stay blocked while the native write is still in flight.
+        app.sync_slider("Microphone", 75.0);
+        assert_eq!(app.slider_values["Microphone"], 80.0);
+        let _ = app.update(Message::SliderApplied { key: "Microphone".into(), result: Ok(()) });
+        assert!(!app.applying_sliders.contains("Microphone"));
         app.slider_changed_at.insert("Microphone".into(), Instant::now() - Duration::from_secs(4));
         app.sync_slider("Microphone", 75.0);
         assert_eq!(app.slider_values["Microphone"], 75.0);
@@ -4193,7 +4975,7 @@ mod tests {
         let mut second = config.pages[0].layout[0].items[0].clone();
         second.layout[0].items[0].properties.title = "Second Unique".into();
         config.pages[0].layout[0].items.push(second);
-        let location = search_hits(&config, "Second Unique")[0].location.clone();
+        let location = build_search_cache(&config, "Second Unique").1[0].location.clone();
         let (mut app, _) = CenterApp::new(config, None, None);
         let _ = app.update(Message::OpenSearchResult(location));
         assert_eq!(app.visible_items()[0].properties.title, "Second Unique");
@@ -4385,31 +5167,39 @@ mod tests {
             std::fs::create_dir_all(&colors).unwrap();
             let palette = colors.join("dusky_center.json");
             std::fs::write(&palette, r##"{"bg":"#123456","fg":"#eeeeee","accent":"#aabbcc","secondary":"#778899","tertiary":"#8899aa"}"##).unwrap();
-            let _ = app.update(Message::Tick);
+            let tick = app.update(Message::Tick);
+            complete(&mut app, tick);
             let valid_theme = app.theme;
             assert_eq!(valid_theme.bg, Color::from_rgb8(0x12, 0x34, 0x56));
             std::fs::write(&palette, "{").unwrap();
-            let _ = app.update(Message::Tick);
+            let tick = app.update(Message::Tick);
+            complete(&mut app, tick);
             assert_eq!(app.theme, valid_theme);
             std::fs::remove_file(&palette).unwrap();
-            let _ = app.update(Message::Tick);
+            let tick = app.update(Message::Tick);
+            complete(&mut app, tick);
             assert_eq!(app.theme, valid_theme);
+            let config_file = root.join("dusky/dusky_config.toml");
+            std::fs::create_dir_all(config_file.parent().unwrap()).unwrap();
             app.dynamic_options.insert("Choice".into(), vec!["Old dynamic".into()]);
-            std::fs::write(root.join("dusky_config.toml"), "pages = [").unwrap();
+            std::fs::write(&config_file, "pages = [").unwrap();
             let _ = app.update(Message::ReloadConfig);
             assert!(app.action_error.as_ref().unwrap().starts_with("Reload:"));
+            assert!(app.status_notice.is_none());
             assert_eq!(app.config.pages[0].id, "home");
             assert_eq!(app.dynamic_options["Choice"], ["Old dynamic"]);
             assert_eq!(app.theme, valid_theme);
-            std::fs::write(root.join("dusky_config.toml"), "[[pages]]\nid='fixture'\ntitle='Fixture'\n").unwrap();
+            std::fs::write(&config_file, "[[pages]]\nid='fixture'\ntitle='Fixture'\n").unwrap();
             let _ = app.update(Message::ExecuteAction(ActionConfig::Reload));
             assert_eq!(app.config.pages[0].id, "fixture");
+            assert_eq!(app.config_path, config_file);
+            assert!(app.status_notice.is_some());
             assert!(app.dynamic_options.is_empty(), "successful reload must discard old option sources");
             assert!(app.action_error.is_none());
-            std::fs::write(root.join("dusky_config.toml"), "[[pages]]\nid='first'\ntitle='First'\n[[pages]]\nid='second'\ntitle='Second'\n").unwrap();
+            std::fs::write(&config_file, "[[pages]]\nid='first'\ntitle='First'\n[[pages]]\nid='second'\ntitle='Second'\n").unwrap();
             let _ = app.update(Message::ReloadConfig);
             let _ = app.update(Message::SelectPage(1));
-            std::fs::write(root.join("dusky_config.toml"), "[[pages]]\nid='second'\ntitle='Second'\n[[pages]]\nid='first'\ntitle='First'\n").unwrap();
+            std::fs::write(&config_file, "[[pages]]\nid='second'\ntitle='Second'\n[[pages]]\nid='first'\ntitle='First'\n").unwrap();
             let _ = app.update(Message::ReloadConfig);
             assert_eq!(app.active_page_idx(), 0, "reload must preserve the page id when pages are reordered");
             std::fs::write(root.join("bin/hyprctl"), "#!/usr/bin/bash\nexit 1\n").unwrap();
@@ -4561,5 +5351,633 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn reload_with_config_override_resets_stale_state_preserves_inflight_and_handles_mixed_controls() {
+        let root = std::env::temp_dir().join(format!("dusky-reload-state-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let cfg_path = root.join("custom.toml");
+
+        let v1 = r#"
+[[pages]]
+id = "home"
+title = "Home"
+
+[[pages.layout]]
+type = "section"
+[pages.layout.properties]
+title = "Power Management"
+
+[[pages.layout.items]]
+type = "selection"
+[pages.layout.items.properties]
+title = "Active Profile"
+options = ["Balanced", "Performance"]
+
+[[pages.layout]]
+type = "controls"
+[pages.layout.properties]
+title = "Audio"
+
+[[pages.layout.items]]
+type = "slider"
+[pages.layout.items.properties]
+title = "Volume"
+min = 0.0
+max = 100.0
+default = 50.0
+
+[[pages.layout.items]]
+type = "slider"
+[pages.layout.items.properties]
+title = "Generic Gain"
+min = 0.0
+max = 100.0
+default = 20.0
+
+[[pages.layout.items]]
+type = "label"
+[pages.layout.items.properties]
+title = "Status"
+[pages.layout.items.value]
+type = "static"
+text = "v1"
+"#;
+        std::fs::write(&cfg_path, v1).unwrap();
+        let loaded = AppConfig::load_resolved(Some(&cfg_path)).unwrap();
+        let (mut app, _initial) = CenterApp::new_loaded(loaded, Some(cfg_path.clone()), None, None);
+
+        // Seed stale state alongside protected in-flight / expander / core state.
+        app.slider_values.insert("Volume".into(), 95.0);
+        app.slider_values.insert("Generic Gain".into(), 88.0);
+        app.slider_values.insert("InFlightSlider".into(), 42.0);
+        app.applying_sliders.insert("InFlightSlider".into());
+        app.toggle_states.insert("expander:Group".into(), true);
+        app.toggle_states.insert("BusyToggle".into(), true);
+        app.toggle_states.insert("StaleToggle".into(), true);
+        app.busy_controls.insert("BusyToggle".into());
+        app.selected_options.insert("Active Profile".into(), "Performance".into());
+        app.live_labels.insert("Status".into(), "v1".into());
+        app.unavailable_controls.insert("StaleToggle".into());
+        app.control_polled_at.insert("label:Status".into(), Instant::now());
+        app.hovered_item = Some("StaleToggle".into());
+        // Simulate an in-flight pre-reload poll that must not block the reload refresh.
+        let old_gen = app.control_generation;
+        app.controls_loading = Some(old_gen);
+        app.polled_generation = Some(old_gen);
+
+        let v2 = r#"
+[[pages]]
+id = "home"
+title = "Home"
+
+[[pages.layout]]
+type = "section"
+[pages.layout.properties]
+title = "Power Management"
+
+[[pages.layout.items]]
+type = "selection"
+[pages.layout.items.properties]
+title = "Active Profile"
+options = ["Eco", "Turbo"]
+
+[[pages.layout.items]]
+type = "label"
+[pages.layout.items.properties]
+title = "Added Power Row"
+[pages.layout.items.value]
+type = "static"
+text = "present"
+
+[[pages.layout]]
+type = "controls"
+[pages.layout.properties]
+title = "Audio"
+
+[[pages.layout.items]]
+type = "slider"
+[pages.layout.items.properties]
+title = "Volume"
+min = 0.0
+max = 80.0
+default = 40.0
+
+[[pages.layout.items]]
+type = "slider"
+[pages.layout.items.properties]
+title = "Generic Gain"
+min = 0.0
+max = 100.0
+default = 35.0
+
+[[pages.layout.items]]
+type = "label"
+[pages.layout.items.properties]
+title = "Status"
+[pages.layout.items.value]
+type = "static"
+text = "v2"
+"#;
+        std::fs::write(&cfg_path, v2).unwrap();
+
+        let reload_task = app.update(Message::ReloadConfig);
+        assert!(reload_task.units() > 0, "reload must dispatch fresh queries even when a prior poll was in flight");
+        assert_eq!(app.config_path, cfg_path);
+        assert!(app.action_error.is_none());
+        assert!(app.status_notice.as_ref().is_some_and(|(msg, _)| msg.starts_with("Reloaded ")));
+
+        // Protected state survives; Volume is clamped to its new max (80.0).
+        assert_eq!(app.slider_values["Volume"], 80.0);
+        assert_eq!(app.slider_values["InFlightSlider"], 42.0);
+        assert_eq!(app.slider_values["Generic Gain"], 35.0);
+        assert_eq!(app.toggle_states.get("expander:Group"), Some(&true));
+        assert_eq!(app.toggle_states.get("BusyToggle"), Some(&true));
+        assert!(!app.toggle_states.contains_key("StaleToggle"));
+        assert!(!app.unavailable_controls.contains("StaleToggle"));
+        assert!(app.hovered_item.is_none());
+        assert_eq!(app.selected_options.get("Active Profile").map(String::as_str), Some("Eco"));
+
+        // Late out-of-order reply from old generation must not schedule a redundant poll.
+        let stale_reply = app.update(Message::ControlsLoaded {
+            generation: old_gen,
+            slider_revision: 0,
+            snapshot: Snapshot {
+                labels: vec![("Status".into(), "stale".into())],
+                ..Default::default()
+            },
+        });
+        assert_eq!(stale_reply.units(), 0);
+
+        // Complete reload queries and confirm both added Power Management row and updated label render cleanly.
+        complete(&mut app, reload_task);
+        assert_eq!(app.live_labels.get("Status").map(String::as_str), Some("v2"));
+        assert_eq!(app.live_labels.get("Added Power Row").map(String::as_str), Some("present"));
+        let _ = app.view();
+
+        // Notice auto-clears on Tick after 2 seconds.
+        app.status_notice.as_mut().unwrap().1 = Instant::now() - Duration::from_secs(3);
+        let _ = app.update(Message::Tick);
+        assert!(app.status_notice.is_none());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn reload_restores_nested_duplicate_subpages_and_falls_back_when_removed() {
+        let root = std::env::temp_dir().join(format!("dusky-reload-nav-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let cfg_path = root.join("nav.toml");
+
+        let v1 = r#"
+[[pages]]
+id = "net"
+title = "Network"
+
+[[pages.layout]]
+type = "section"
+[pages.layout.properties]
+title = "Group"
+
+[[pages.layout.items]]
+type = "navigation"
+[pages.layout.items.properties]
+title = "Same"
+[[pages.layout.items.layout]]
+type = "section"
+[[pages.layout.items.layout.items]]
+type = "label"
+[pages.layout.items.layout.items.properties]
+title = "First"
+
+[[pages.layout.items]]
+type = "navigation"
+[pages.layout.items.properties]
+title = "Same"
+[[pages.layout.items.layout]]
+type = "section"
+[[pages.layout.items.layout.items]]
+type = "label"
+[pages.layout.items.layout.items.properties]
+title = "Second v1"
+"#;
+        std::fs::write(&cfg_path, v1).unwrap();
+        let loaded = AppConfig::load_resolved(Some(&cfg_path)).unwrap();
+        let (mut app, _) = CenterApp::new_loaded(loaded, Some(cfg_path.clone()), None, None);
+
+        let second_sections = app.config.pages[0].layout[0].items[1].layout.clone();
+        let _ = app.update(Message::PushSubPage {
+            title: "Same".into(),
+            occurrence: 1,
+            sections: second_sections,
+        });
+        assert_eq!(app.visible_items()[0].properties.title, "Second v1");
+
+        // Reload with an edited item inside the second "Same" subpage.
+        let v2 = v1.replace("Second v1", "Second v2");
+        std::fs::write(&cfg_path, v2).unwrap();
+        let _ = app.update(Message::ReloadConfig);
+        assert_eq!(app.nav_stack.len(), 2);
+        assert_eq!(app.visible_items()[0].properties.title, "Second v2");
+
+        // Remove the second "Same" subpage; reload must fall back cleanly to the root page.
+        let v3 = r#"
+[[pages]]
+id = "net"
+title = "Network"
+
+[[pages.layout]]
+type = "section"
+[pages.layout.properties]
+title = "Group"
+
+[[pages.layout.items]]
+type = "navigation"
+[pages.layout.items.properties]
+title = "Same"
+[[pages.layout.items.layout]]
+type = "section"
+[[pages.layout.items.layout.items]]
+type = "label"
+[pages.layout.items.layout.items.properties]
+title = "First"
+"#;
+        std::fs::write(&cfg_path, v3).unwrap();
+        let _ = app.update(Message::ReloadConfig);
+        assert_eq!(app.nav_stack.len(), 1);
+        assert!(matches!(app.nav_stack[0], NavView::Root(0)));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn launch_mode_toggle_avoids_optimistic_flicker_and_observed_button_surfaces_failure() {
+        let config: AppConfig = toml::from_str(r#"
+[[pages]]
+id = "home"
+title = "Home"
+
+[[pages.layout]]
+type = "section"
+[pages.layout.properties]
+title = "Actions"
+
+[[pages.layout.items]]
+type = "toggle"
+[pages.layout.items.properties]
+title = "Launch Toggle"
+state_command = "printf no"
+[pages.layout.items.on_toggle.enabled]
+type = "exec"
+command = "true"
+mode = "launch"
+[pages.layout.items.on_toggle.disabled]
+type = "exec"
+command = "true"
+mode = "launch"
+
+[[pages.layout.items]]
+type = "button"
+[pages.layout.items.properties]
+title = "Observed Fail"
+[pages.layout.items.on_press]
+type = "exec"
+command = "printf boom >&2; exit 7"
+mode = "apply"
+"#).unwrap();
+        let (mut app, initial) = CenterApp::new(config, None, None);
+        complete(&mut app, initial);
+        assert_eq!(app.toggle_states.get("Launch Toggle"), Some(&false));
+
+        let pair = app.config.pages[0].layout[0].items[0].on_toggle.clone();
+        let toggle_task = app.update(Message::ToggleItem {
+            key: "Launch Toggle".into(),
+            is_enabled: true,
+            on_toggle: pair,
+        });
+        // Launch-mode toggle must NOT flip optimistically while the launcher runs.
+        assert_eq!(app.toggle_states.get("Launch Toggle"), Some(&false));
+        assert!(app.busy_controls.contains("Launch Toggle"));
+        complete(&mut app, toggle_task);
+        assert_eq!(app.toggle_states.get("Launch Toggle"), Some(&false));
+        assert!(!app.busy_controls.contains("Launch Toggle"));
+
+        // Observed apply button runs off-thread, tracks active_actions, and surfaces stderr.
+        let fail_action = app.config.pages[0].layout[0].items[1].on_press.clone().unwrap();
+        let btn_task = app.update(Message::ExecuteAction(fail_action));
+        assert_eq!(app.active_actions, 1);
+        assert!(!app.writes_finished());
+        complete(&mut app, btn_task);
+        assert_eq!(app.active_actions, 0);
+        assert!(app.writes_finished());
+        assert!(app.action_error.as_deref().is_some_and(|e| e.contains("boom")));
+
+        // Detached missing-binary button surfaces spawn error off-thread without blocking close.
+        let missing = ActionConfig::Argv {
+            argv: vec!["/definitely-missing-dusky-bin-42".into()],
+            expanded_argv: false,
+            terminal: false,
+            requires_root: false,
+            mode: String::new(),
+            timeout: None,
+        };
+        let launch_task = app.update(Message::ExecuteAction(missing));
+        assert_eq!(app.active_actions, 0);
+        assert!(app.writes_finished());
+        complete(&mut app, launch_task);
+        assert!(app.action_error.as_deref().is_some_and(|e| e.contains("Executable not found")));
+    }
+
+    #[test]
+    fn cached_search_button_text_file_cache_and_empty_controls_section_behave_cleanly() {
+        let root = std::env::temp_dir().join(format!("dusky-i2-ui-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let badge = root.join("behind");
+        std::fs::write(&badge, "0\n").unwrap();
+
+        let cfg_str = format!(r#"
+[[pages]]
+id = "home"
+title = "Home"
+
+[[pages.layout]]
+type = "grid_section"
+
+[[pages.layout.items]]
+type = "grid_card"
+[pages.layout.items.properties]
+title = "Dusky"
+button_text_file = "{}"
+button_text_map = {{ "0" = "Updated", "default" = "Available" }}
+
+[[pages.layout]]
+type = "controls"
+[pages.layout.properties]
+title = "Display"
+
+[[pages.layout.items]]
+type = "slider"
+[pages.layout.items.properties]
+title = "Night Light"
+"#, badge.display());
+        let config: AppConfig = toml::from_str(&cfg_str).unwrap();
+        let (mut app, initial) = CenterApp::new(config, None, None);
+
+        // Night Light is inactive -> Display controls section has 0 visible items.
+        assert!(app.visible_controls_items(&app.config.pages[0].layout[1]).is_empty());
+        let _ = app.view();
+
+        complete(&mut app, initial);
+        let badge_key = badge.to_string_lossy().into_owned();
+        assert_eq!(app.file_texts.get(&badge_key).map(String::as_str), Some("0"));
+
+        // Deleting the file clears the cached entry on the next poll.
+        std::fs::remove_file(&badge).unwrap();
+        app.control_generation += 1;
+        let refresh = app.refresh_controls();
+        complete(&mut app, refresh);
+        assert!(!app.file_texts.contains_key(&badge_key));
+
+        // Search cache populates on SearchChanged and clears on ClearSearch.
+        let _ = app.update(Message::SearchChanged("Dusky".into()));
+        assert!(app.search_cache.as_ref().is_some_and(|(q, total, hits)| q == "Dusky" && *total == 1 && hits.len() == 1));
+        let _ = app.view();
+        let _ = app.update(Message::ClearSearch);
+        assert!(app.search_cache.is_none());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn default_brightness_action_falls_back_to_ddc_when_local_backlight_fails() {
+        const CHILD: &str = "DUSKY_CENTER_DDC_FALLBACK_FIXTURE";
+        if let Some(root) = std::env::var_os(CHILD) {
+            let root = PathBuf::from(root);
+            let cache = sys::ddc_cache_file();
+            crate::backend::cmd::atomic_write_text(&cache, r#"[{"bus": 4, "max": 100}]"#);
+            let config: AppConfig = toml::from_str(r#"
+[[pages]]
+id = "home"
+title = "Home"
+[[pages.layout]]
+type = "controls"
+[[pages.layout.items]]
+type = "slider"
+[pages.layout.items.properties]
+title = "Brightness"
+min = 1.0
+max = 100.0
+[pages.layout.items.on_change]
+type = "exec"
+command = "brightnessctl set {value}%"
+"#).unwrap();
+            let (mut app, _) = CenterApp::new(config, None, None);
+            let action = app.config.pages[0].layout[0].items[0].on_change.clone();
+            let task = app.update(Message::SliderChanged {
+                key: "Brightness".into(),
+                value: 65.0,
+                on_change: action,
+                debounce: false,
+            });
+            complete(&mut app, task);
+            assert!(app.action_error.is_none(), "DDC fallback should succeed: {:?}", app.action_error);
+            assert_eq!(
+                std::fs::read_to_string(root.join("ddc-calls")).unwrap(),
+                "setvcp 10 65 --bus 4\n"
+            );
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("dusky-ddc-fallback-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::os::unix::fs::symlink("/usr/bin/bash", bin.join("bash")).unwrap();
+        let brightnessctl = bin.join("brightnessctl");
+        std::fs::write(&brightnessctl, "#!/usr/bin/bash\nprintf 'No backlight' >&2\nexit 1\n").unwrap();
+        std::fs::set_permissions(&brightnessctl, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let ddcutil = bin.join("ddcutil");
+        std::fs::write(
+            &ddcutil,
+            "#!/usr/bin/bash\nprintf '%s\\n' \"$*\" >> \"$DUSKY_CENTER_DDC_FALLBACK_FIXTURE/ddc-calls\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&ddcutil, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "ui::tests::default_brightness_action_falls_back_to_ddc_when_local_backlight_fails",
+                "--nocapture",
+            ])
+            .env(CHILD, &root)
+            .env("XDG_RUNTIME_DIR", &root)
+            .env("PATH", &bin)
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(
+            result.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+
+    #[test]
+    fn transitions_activate_on_navigation_and_settle_to_zero_idle_animations() {
+        let config: AppConfig = toml::from_str(r#"
+[[pages]]
+id = "first"
+title = "First"
+[[pages.layout]]
+type = "section"
+[pages.layout.properties]
+title = "Main"
+[[pages.layout.items]]
+type = "navigation"
+[pages.layout.items.properties]
+title = "Sub"
+[[pages.layout.items.layout]]
+type = "section"
+[[pages.layout.items.layout.items]]
+type = "expander"
+[pages.layout.items.layout.items.properties]
+title = "Details"
+[[pages.layout.items.layout.items.items]]
+type = "label"
+[pages.layout.items.layout.items.items.properties]
+title = "Inner"
+[pages.layout.items.layout.items.items.value]
+type = "static"
+text = "ok"
+
+[[pages]]
+id = "second"
+title = "Second"
+"#).unwrap();
+        let (mut app, _) = CenterApp::new(config, None, None);
+        assert!(!app.has_active_animations(), "cold boot must start with zero active animations");
+
+        // PushSubPage starts Push glide.
+        let sub_sections = app.config.pages[0].layout[0].items[0].layout.clone();
+        let _ = app.update(Message::PushSubPage {
+            title: "Sub".into(),
+            occurrence: 0,
+            sections: sub_sections,
+        });
+        assert!(app.has_active_animations());
+        assert_eq!(app.nav_transition.unwrap().direction, NavDirection::Push);
+
+        // Expander open animates and retargets cleanly; settles to idle.
+        let _ = app.update(Message::ToggleItem {
+            key: "expander:Details".into(),
+            is_enabled: true,
+            on_toggle: None,
+        });
+        assert!(app.expander_anims.contains_key("expander:Details"));
+        let _ = app.view();
+
+        let after_settle = app.animation_now + Duration::from_millis(250);
+        let _ = app.update(Message::AnimationFrame(after_settle));
+        assert!(!app.has_active_animations(), "all animations must stop after settling");
+        assert!(app.nav_transition.is_none());
+        assert!(app.expander_anims.is_empty());
+
+        // PopSubPage starts Pop glide and clears expander_anims.
+        let _ = app.update(Message::ToggleItem {
+            key: "expander:Details".into(),
+            is_enabled: false,
+            on_toggle: None,
+        });
+        assert!(!app.expander_anims.is_empty());
+        let _ = app.update(Message::PopSubPage);
+        assert_eq!(app.nav_transition.unwrap().direction, NavDirection::Pop);
+        assert!(app.expander_anims.is_empty());
+
+        // Root page switch uses directional PageDown / PageUp.
+        let _ = app.update(Message::SelectPage(1));
+        assert_eq!(app.nav_transition.unwrap().direction, NavDirection::PageDown);
+        let _ = app.update(Message::SelectPage(0));
+        assert_eq!(app.nav_transition.unwrap().direction, NavDirection::PageUp);
+
+        // Sidebar and search bar animate smoothly and settle cleanly.
+        let _ = app.update(Message::ToggleSidebar);
+        let _ = app.update(Message::ToggleSearch);
+        assert!(app.has_active_animations());
+        let _ = app.view();
+        let later = app.animation_now + Duration::from_millis(300);
+        let _ = app.update(Message::AnimationFrame(later));
+        assert!(!app.has_active_animations());
+        assert_eq!(app.sidebar_anim.value(later), 0.0);
+        assert_eq!(app.search_anim.value(later), 1.0);
+
+        // OpenSearchResult snaps search bar closed and ancestor expanders open while sliding.
+        let loc = build_search_cache(&app.config, "Inner").1[0].location.clone();
+        let _ = app.update(Message::OpenSearchResult(loc));
+        assert_eq!(app.search_anim.value(app.animation_now), 0.0);
+        assert!(!app.search_anim.is_active(app.animation_now));
+        assert!(app.expander_anims.is_empty());
+        assert_eq!(app.toggle_states.get("expander:Details"), Some(&true));
+        assert_eq!(app.nav_transition.unwrap().direction, NavDirection::Push);
+        assert!(app.has_active_animations());
+
+        let finish = app.animation_now + Duration::from_millis(1300);
+        let _ = app.update(Message::AnimationFrame(finish));
+        assert!(!app.has_active_animations());
+    }
+
+    #[test]
+    fn reload_stays_calm_in_place_and_pops_only_on_subpage_fallback() {
+        let root = std::env::temp_dir().join(format!("dusky-reload-anim-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let cfg_path = root.join("anim.toml");
+
+        let with_sub = r#"
+[[pages]]
+id = "p"
+title = "Page"
+[[pages.layout]]
+type = "section"
+[[pages.layout.items]]
+type = "navigation"
+[pages.layout.items.properties]
+title = "Child"
+[[pages.layout.items.layout]]
+type = "section"
+[[pages.layout.items.layout.items]]
+type = "label"
+[pages.layout.items.layout.items.properties]
+title = "Row"
+"#;
+        std::fs::write(&cfg_path, with_sub).unwrap();
+        let loaded = AppConfig::load_resolved(Some(&cfg_path)).unwrap();
+        let (mut app, _) = CenterApp::new_loaded(loaded, Some(cfg_path.clone()), None, None);
+
+        let sub_sections = app.config.pages[0].layout[0].items[0].layout.clone();
+        let _ = app.update(Message::PushSubPage {
+            title: "Child".into(),
+            occurrence: 0,
+            sections: sub_sections,
+        });
+        let settle = app.animation_now + Duration::from_millis(300);
+        let _ = app.update(Message::AnimationFrame(settle));
+        assert!(app.nav_transition.is_none());
+
+        // In-place reload keeps view calm.
+        let _ = app.update(Message::ReloadConfig);
+        assert!(app.nav_transition.is_none());
+
+        // Removing the active subpage triggers a gentle Pop fallback transition.
+        std::fs::write(&cfg_path, "[[pages]]\nid = 'p'\ntitle = 'Page'\n").unwrap();
+        let _ = app.update(Message::ReloadConfig);
+        assert_eq!(app.nav_transition.unwrap().direction, NavDirection::Pop);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

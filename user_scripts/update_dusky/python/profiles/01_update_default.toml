@@ -63,7 +63,7 @@ search_dirs = [
 tasks = [
     # ================= CUSTOM =====================
 
-    "S | once | temp_python_315_installer.py install",
+    "S | temp_python_315_installer.py install",
     # "S | once | temp_python_315_installer.py --undo",
 
     "U | once | backup_hyprlang_files.sh",
@@ -90,6 +90,7 @@ tasks = [
     "S | ignore-fail | 055_pacman_reflector.sh",
     # "S | 058_aur_paru_fallback_yay.sh",
     "S | 060_package_installation.py -p updater_packages --no-upgrade --auto-exit",
+    "S | once | 064_boot_speed_optimization.py",
     # "S | 070_openssh_setup.sh",
     # "U | 075_changing_shell_zsh.sh",
     # "S | 085_warp.py",
@@ -179,6 +180,8 @@ tasks = [
     "U | 152_dusky_tray_setup.py",
     "U | 153_dusky_center_setup.py",
     "U | 153_dusky_overview_setup.py",
+    "U | 154_dusky_casts_setup.py",
+    "U | 156_dusky_bluetooth_setup.py",
     "U | once,ignore-fail | wallpaper_selector_to_dusky_paper_rename_cache.py --cleanup",
     # "U | once | append_defaults_keybinds_edit_here.sh",
     "U | ignore-fail | tui_matugen.py --smart",

@@ -363,6 +363,16 @@ hl.window_rule({
     pin = true
 })
 
+--- Dusky Bluetooth: same compact footprint as the old Blueman manager, slightly larger ---
+hl.window_rule({
+    name = "dusky_bluetooth_window",
+    match = { class = "^(dusky_bluetooth)$" },
+    float = true,
+    size = {560, 360},
+    center = true,
+    pin = true
+})
+
 --- handbrake ---
 hl.window_rule({
     name = "handbrake",
@@ -1936,17 +1946,6 @@ hl.config({
 --     size = {1135, 634},
 --     center = true
 -- })
-
---- Calendar (ikhal): Float with Default Size ---
-hl.window_rule({
-    name = "float-calendar",
-    match = {
-        class = "^(ikhal)$"
-    },
-    float = true,
-    size = {650, 700},
-    center = true
-})
 
 --- 470_vesktop_matugen.sh (Vesktop Setup Script ONLY - 80% W, 80% H Floating Dynamic) ---
 hl.window_rule({

@@ -190,7 +190,6 @@ window#waybar > box {
   color: @on_secondary_container;
 }
 
-
 #workspaces button.visible {
   background-color: alpha(@surface_container_highest, 0.6);
   color: @on_surface;
