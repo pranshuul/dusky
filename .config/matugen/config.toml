@@ -35,7 +35,7 @@ post_hook   = '''
 input_path  = '/dev/null'
 output_path = '/dev/null'
 post_hook   = '''
-  gsettings set org.gnome.desktop.interface icon-theme "Papirus-Dark" || :
+  gsettings set org.gnome.desktop.interface icon-theme "breeze-dark" || :
 '''
 
 # [templates.papirus-folders]
@@ -145,10 +145,10 @@ post_hook   = 'hyprctl reload config-only || :'
 input_path  = '~/.config/matugen/templates/hyprlock-colors.conf'
 output_path = '~/.config/matugen/generated/hyprlock-colors.conf'
 
-# [templates.dusky_cursor]
-# input_path  = '~/.config/matugen/templates/dusky-cursor.env'
-# output_path = '~/.config/matugen/generated/dusky-cursor.env'
-# post_hook   = 'python3 "$HOME/user_scripts/cursor/color/dusky_cursor.py" --apply --quiet || echo "dusky_cursor: exit $?" >&2'
+[templates.dusky_cursor]
+input_path  = '~/.config/matugen/templates/dusky_cursor.env'
+output_path = '~/.config/matugen/generated/dusky_cursor.env'
+post_hook   = 'python3 "$HOME/user_scripts/cursor/color/dusky_cursor.py" --apply --quiet || echo "dusky_cursor: exit $?" >&2'
 
 # The script owns its own rotating log ($XDG_CACHE_HOME/dusky-cursor/hook.log),
 # so no shell redirection is needed. --quiet keeps matugen's terminal clean
@@ -276,12 +276,20 @@ post_hook   = '''
   ln -nfs "$HOME/.config/matugen/generated/yazi-theme.toml" "$HOME/.config/yazi/theme.toml"
 '''
 
+[templates.luciole]
+input_path  = '~/.config/matugen/templates/luciole-colors.toml'
+output_path = '~/.config/matugen/generated/luciole-colors.toml'
+post_hook   = '''
+  mkdir -p "$HOME/.config/luciole"
+  tmp="$(mktemp "$HOME/.config/luciole/.colors.toml.XXXXXX")"
+  cp "$HOME/.config/matugen/generated/luciole-colors.toml" "$tmp" && mv -f "$tmp" "$HOME/.config/luciole/colors.toml" || rm -f "$tmp"
+'''
+
+# Zathura loads this generated palette via relative include in ~/.config/zathura/zathurarc.
+# No post-hook: works with both Matugen and the offline vivid palette publisher.
 [templates.zathura]
 input_path  = '~/.config/matugen/templates/zathura-colors'
 output_path = '~/.config/matugen/generated/zathura-colors'
-post_hook   = '''
-  ln -nfs "$HOME/.config/matugen/generated/zathura-colors" "$HOME/.config/zathura/zathurarc"
-'''
 
 # [templates.starship]
 # input_path  = '~/.config/matugen/templates/starship-colors.toml'

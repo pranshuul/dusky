@@ -39,7 +39,7 @@ end
 -- -------------------------------------------------------------------------------------------------
 --
 -- terminal    = "foot"
--- fileManager = "thunar"
+-- fileManager = "luciole"
 -- menu        = "rofi -show drun"
 -- browser     = "firefox"
 -- textEditor  = "mousepad"
@@ -95,7 +95,7 @@ hl.bind(
 
 hl.bind(
     "SUPER + CTRL + SHIFT + SPACE",
-    hl.dsp.exec_cmd("pkill rofi; " .. dusky_scripts .. "rofi/calculator.sh"),
+    hl.dsp.exec_cmd("dusky_calculator"),
     { description = "Calculator" }
 )
 
@@ -343,10 +343,10 @@ hl.bind(
     { description = "Kill Process" }
 )
 
--- --- Wayclick & OSD Key Presses ---
+-- --- Dusky Click & OSD Key Presses ---
 hl.bind(
     "SUPER + U",
-    hl.dsp.exec_cmd(dusky_scripts .. "wayclick/dusky_wayclick.sh"),
+    hl.dsp.exec_cmd("dusky_click"),
     { description = "Key Press Sound" }
 )
 
@@ -614,24 +614,24 @@ hl.bind(
 
 
 
--- Kokoro TTS
+-- Dusky Phonon TTS
 hl.bind(
     "SUPER + O",
-    hl.dsp.exec_cmd("wl-copy \"$(wl-paste -p)\" && " .. dusky_scripts .. "tts_stt/dusky_kokoro/trigger.sh"),
-    { description = "TTS Kokoro GPU" }
+    hl.dsp.exec_cmd("wl-copy \"$(wl-paste -p)\" && " .. dusky_scripts .. "tts_stt/dusky_phonon/trigger.sh"),
+    { description = "TTS Dusky Phonon" }
 )
 
--- Kokoro TTS - VC Routed
+-- Dusky Phonon TTS - VC Routed
 hl.bind(
     "SUPER + SHIFT + O",
     hl.dsp.exec_cmd(dusky_scripts .. "audio/router/TTS_VC.sh"),
     { description = "TTS VC" }
 )
 
--- English dictation (Moonshine CPU)
+-- English dictation (Granite Speech)
 hl.bind(
     "SUPER + I",
-    hl.dsp.exec_cmd(dusky_scripts .. "tts_stt/dusky_parakeet/dusky_trigger.py --push"),
+    hl.dsp.exec_cmd(dusky_scripts .. "tts_stt/dusky_granite/dusky_trigger.py --toggle"),
     { description = "STT English to clipboard" }
 )
 
@@ -1400,7 +1400,7 @@ hl.bind(
 -- Calculator
 hl.bind(
     "XF86Calculator",
-    hl.dsp.exec_cmd("gnome-calculator"),
+    hl.dsp.exec_cmd("dusky_calculator"),
     { description = "Calculator" }
 )
 

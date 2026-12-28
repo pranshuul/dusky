@@ -8,7 +8,7 @@ set -euo pipefail
 DAEMON_SCRIPT="$HOME/user_scripts/mako_osd/dusky_glance/dusky_glance_daemon.sh"
 
 # --- CONFIGURATION STATE ---
-SETTINGS_DIR="$HOME/.config/dusky/settings/dusky_glance"
+SETTINGS_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/dusky/settings/dusky_glance"
 mkdir -p "$SETTINGS_DIR"
 TIMER_STATE="$SETTINGS_DIR/timer.state"
 POMO_STATE="$SETTINGS_DIR/pomodoro.state"
@@ -177,12 +177,10 @@ fi
 
 # Width perfectly tuned to wrap the text and icons without dead space.
 declare -a ROFI_CMD=(
-    rofi -dmenu -i -no-custom -location 3
+    rofi -dmenu -i -no-show-icons -no-custom
     -theme-str '
         window {
             width: 520px;
-            x-offset: -20px;
-            y-offset: 20px;
             padding: 24px;
             border-radius: 20px;
         }
@@ -228,12 +226,10 @@ declare -a ROFI_CMD=(
 
 # Sub-menu styling optimized for single-column exact fits.
 declare -a ROFI_SUB=(
-    rofi -dmenu -i -no-custom -location 3
+    rofi -dmenu -i -no-show-icons -no-custom
     -theme-str '
         window { 
             width: 380px; 
-            x-offset: -20px;
-            y-offset: 20px;
             padding: 20px; 
             border-radius: 20px; 
         }
@@ -273,8 +269,9 @@ declare -a ROFI_SUB=(
     '
 )
 
-# Prompt layout strictly for text-entry duration fields.
-PROMPT_STYLE='window { width: 340px; x-offset: -20px; y-offset: 20px; padding: 20px; border-radius: 20px; } mainbox { children: [ inputbar ]; } inputbar { padding: 12px 18px; border-radius: 99px; spacing: 12px; children: [ prompt, entry ]; } prompt { vertical-align: 0.5; font: "JetBrainsMono Nerd Font Bold 12"; } entry { vertical-align: 0.5; placeholder: "Enter duration..."; } listview { lines: 0; }'
+# Prompt layout strictly for text-entry duration/label fields.
+PROMPT_STYLE='window { width: 340px; padding: 20px; border-radius: 20px; } mainbox { children: [ inputbar ]; } inputbar { padding: 12px 18px; border-radius: 99px; spacing: 12px; children: [ prompt, entry ]; } prompt { vertical-align: 0.5; font: "JetBrainsMono Nerd Font Bold 12"; } entry { vertical-align: 0.5; placeholder: "Enter duration..."; } listview { lines: 0; }'
+declare -a ROFI_PROMPT=(rofi -dmenu -i -no-show-icons -theme-str "$PROMPT_STYLE")
 
 # Flow is vertical by default (so 0..5 in Col 1, and 6..11 in Col 2)
 # This maps Row 1 Col 1 to Index 0, and Row 1 Col 2 to Index 6.
@@ -333,19 +330,21 @@ while true; do
         '  Gaming HUD')
             # Dynamic GPU Scan for HUD
             gpu_list=()
-            for card in /sys/class/drm/card[0-9]; do
+            for card in /sys/class/drm/card[0-9]*; do
+                [[ "${card##*/}" =~ ^card[0-9]+$ ]] || continue
                 [[ -r "$card/device/vendor" ]] || continue
-                vendor=$(cat "$card/device/vendor")
+                vendor=""
+                { IFS= read -r vendor < "$card/device/vendor"; } 2>/dev/null || continue
                 vendor_lbl=""
                 case "${vendor,,}" in
                     0x8086) vendor_lbl="Intel" ;;
                     0x1002) vendor_lbl="AMD" ;;
                     0x10de) vendor_lbl="NVIDIA" ;;
-                    *)      vendor_lbl="GPU" ;;
+                    *)      continue ;;
                 esac
                 
                 power_state=""
-                [[ -r "$card/device/power_state" ]] && power_state=$(cat "$card/device/power_state" 2>/dev/null)
+                [[ -r "$card/device/power_state" ]] && { IFS= read -r power_state < "$card/device/power_state"; } 2>/dev/null || true
                 
                 card_name=""
                 if [[ "$power_state" != D3* ]]; then
@@ -358,12 +357,17 @@ while true; do
                 [[ -z "$card_name" ]] && card_name="${vendor_lbl} GPU"
                 
                 boot_vga=0
-                [[ -r "$card/device/boot_vga" ]] && boot_vga=$(cat "$card/device/boot_vga" 2>/dev/null)
+                [[ -r "$card/device/boot_vga" ]] && { IFS= read -r boot_vga < "$card/device/boot_vga"; } 2>/dev/null || true
                 
+                entry="${card##*/}|$card_name|$vendor_lbl|$power_state"
                 if [[ "$boot_vga" == "1" ]]; then
-                    gpu_list=("${card##*/}|$card_name|$vendor_lbl|$power_state" "${gpu_list[@]:-}")
+                    if (( ${#gpu_list[@]} > 0 )); then
+                        gpu_list=("$entry" "${gpu_list[@]}")
+                    else
+                        gpu_list=("$entry")
+                    fi
                 else
-                    gpu_list+=("${card##*/}|$card_name|$vendor_lbl|$power_state")
+                    gpu_list+=("$entry")
                 fi
             done
             
@@ -378,24 +382,26 @@ while true; do
             else
                 while true; do
                     declare -a card_opts=()
+                    declare -a card_entries=()
                     for entry in "${gpu_list[@]}"; do
+                        [[ -n "$entry" ]] || continue
                         IFS='|' read -r c_node c_name c_vend c_pstate <<< "$entry"
+                        [[ -n "$c_node" && -n "$c_vend" ]] || continue
                         if [[ "$c_pstate" == D3* ]]; then
-                            card_opts+=("󰤄  $c_vend ($c_pstate)")
+                            card_opts+=("󰤄  $c_vend ($c_node, $c_pstate)")
                         else
-                            card_opts+=("󰢮  $c_vend (Active)")
+                            card_opts+=("󰢮  $c_vend ($c_node, Active)")
                         fi
+                        card_entries+=("$entry")
                     done
                     card_opts+=("  Back")
-                    
+
                     cardchoice=$(printf '%s\n' "${card_opts[@]}" | "${ROFI_SUB[@]}" -p "Select HUD GPU") || break
                     [[ "$cardchoice" == "  Back" ]] && break
-                    
-                    for entry in "${gpu_list[@]}"; do
-                        IFS='|' read -r c_node c_name c_vend c_pstate <<< "$entry"
-                        if [[ "$cardchoice" == *"$c_vend"* ]]; then
-                            selected_card="$c_node"
-                            selected_vendor="$c_vend"
+
+                    for i in "${!card_entries[@]}"; do
+                        if [[ "$cardchoice" == "${card_opts[i]}" ]]; then
+                            IFS='|' read -r selected_card selected_name selected_vendor selected_pstate <<< "${card_entries[i]}"
                             break
                         fi
                     done
@@ -413,19 +419,21 @@ while true; do
         '󰢮  GPU')
             # Dynamic GPU Scan
             gpu_list=()
-            for card in /sys/class/drm/card[0-9]; do
+            for card in /sys/class/drm/card[0-9]*; do
+                [[ "${card##*/}" =~ ^card[0-9]+$ ]] || continue
                 [[ -r "$card/device/vendor" ]] || continue
-                vendor=$(cat "$card/device/vendor")
+                vendor=""
+                { IFS= read -r vendor < "$card/device/vendor"; } 2>/dev/null || continue
                 vendor_lbl=""
                 case "${vendor,,}" in
                     0x8086) vendor_lbl="Intel" ;;
                     0x1002) vendor_lbl="AMD" ;;
                     0x10de) vendor_lbl="NVIDIA" ;;
-                    *)      vendor_lbl="GPU" ;;
+                    *)      continue ;;
                 esac
                 
                 power_state=""
-                [[ -r "$card/device/power_state" ]] && power_state=$(cat "$card/device/power_state" 2>/dev/null)
+                [[ -r "$card/device/power_state" ]] && { IFS= read -r power_state < "$card/device/power_state"; } 2>/dev/null || true
                 
                 card_name=""
                 if [[ "$power_state" != D3* ]]; then
@@ -438,12 +446,17 @@ while true; do
                 [[ -z "$card_name" ]] && card_name="${vendor_lbl} GPU"
                 
                 boot_vga=0
-                [[ -r "$card/device/boot_vga" ]] && boot_vga=$(cat "$card/device/boot_vga" 2>/dev/null)
+                [[ -r "$card/device/boot_vga" ]] && { IFS= read -r boot_vga < "$card/device/boot_vga"; } 2>/dev/null || true
                 
+                entry="${card##*/}|$card_name|$vendor_lbl|$power_state"
                 if [[ "$boot_vga" == "1" ]]; then
-                    gpu_list=("${card##*/}|$card_name|$vendor_lbl|$power_state" "${gpu_list[@]:-}")
+                    if (( ${#gpu_list[@]} > 0 )); then
+                        gpu_list=("$entry" "${gpu_list[@]}")
+                    else
+                        gpu_list=("$entry")
+                    fi
                 else
-                    gpu_list+=("${card##*/}|$card_name|$vendor_lbl|$power_state")
+                    gpu_list+=("$entry")
                 fi
             done
             
@@ -462,26 +475,26 @@ while true; do
                     IFS='|' read -r selected_card selected_name selected_vendor selected_pstate <<< "${gpu_list[0]}"
                 else
                     declare -a card_opts=()
+                    declare -a card_entries=()
                     for entry in "${gpu_list[@]}"; do
+                        [[ -n "$entry" ]] || continue
                         IFS='|' read -r c_node c_name c_vend c_pstate <<< "$entry"
+                        [[ -n "$c_node" && -n "$c_vend" ]] || continue
                         if [[ "$c_pstate" == D3* ]]; then
-                            card_opts+=("󰤄  $c_vend ($c_pstate)")
+                            card_opts+=("󰤄  $c_vend ($c_node, $c_pstate)")
                         else
-                            card_opts+=("󰢮  $c_vend (Active)")
+                            card_opts+=("󰢮  $c_vend ($c_node, Active)")
                         fi
+                        card_entries+=("$entry")
                     done
                     card_opts+=("  Back")
-                    
+
                     cardchoice=$(printf '%s\n' "${card_opts[@]}" | "${ROFI_SUB[@]}" -p "GPU") || break
                     [[ "$cardchoice" == "  Back" ]] && break
-                    
-                    for entry in "${gpu_list[@]}"; do
-                        IFS='|' read -r c_node c_name c_vend c_pstate <<< "$entry"
-                        if [[ "$cardchoice" == *"$c_vend"* ]]; then
-                            selected_card="$c_node"
-                            selected_name="$c_name"
-                            selected_vendor="$c_vend"
-                            selected_pstate="$c_pstate"
+
+                    for i in "${!card_entries[@]}"; do
+                        if [[ "$cardchoice" == "${card_opts[i]}" ]]; then
+                            IFS='|' read -r selected_card selected_name selected_vendor selected_pstate <<< "${card_entries[i]}"
                             break
                         fi
                     done
@@ -671,14 +684,14 @@ while true; do
                                             "$DAEMON_SCRIPT" --timer "$lt_sec" & disown
                                             exit 0
                                         elif [[ "$tchoice" == *"Minutes"* ]]; then
-                                            val=$(rofi -dmenu -i -p "Duration (Mins)" -location 3 -theme-str "$PROMPT_STYLE") || continue
+                                            val=$("${ROFI_PROMPT[@]}" -p "Duration (Mins)" </dev/null) || continue
                                             val=${val//[!0-9]/}; [[ -z "$val" ]] && continue
                                             echo "${val}m" > "$TIMER_STATE"
                                             save_recent "Timer (${val}m)" "--timer $((val*60))"
                                             "$DAEMON_SCRIPT" --timer "$((val*60))" & disown
                                             exit 0
                                         elif [[ "$tchoice" == *"Seconds"* ]]; then
-                                            val=$(rofi -dmenu -i -p "Duration (Secs)" -location 3 -theme-str "$PROMPT_STYLE") || continue
+                                            val=$("${ROFI_PROMPT[@]}" -p "Duration (Secs)" </dev/null) || continue
                                             val=${val//[!0-9]/}; [[ -z "$val" ]] && continue
                                             echo "${val}s" > "$TIMER_STATE"
                                             save_recent "Timer (${val}s)" "--timer $val"
@@ -706,18 +719,18 @@ while true; do
                                             "$DAEMON_SCRIPT" --pomodoro "$lw_sec" "$lb_sec" & disown
                                             exit 0
                                         elif [[ "$pchoice" == *"Minutes"* ]]; then
-                                            w=$(rofi -dmenu -i -p "Work (Mins)" -location 3 -theme-str "$PROMPT_STYLE") || continue
+                                            w=$("${ROFI_PROMPT[@]}" -p "Work (Mins)" </dev/null) || continue
                                             w=${w//[!0-9]/}; [[ -z "$w" ]] && continue
-                                            b=$(rofi -dmenu -i -p "Break (Mins)" -location 3 -theme-str "$PROMPT_STYLE") || continue
+                                            b=$("${ROFI_PROMPT[@]}" -p "Break (Mins)" </dev/null) || continue
                                             b=${b//[!0-9]/}; [[ -z "$b" ]] && b=0
                                             echo "$((w*60)):$((b*60))" > "$POMO_STATE"
                                             save_recent "Pomodoro (${w}m / ${b}m)" "--pomodoro $((w*60)) $((b*60))"
                                             "$DAEMON_SCRIPT" --pomodoro "$((w*60))" "$((b*60))" & disown
                                             exit 0
                                         elif [[ "$pchoice" == *"Seconds"* ]]; then
-                                            w=$(rofi -dmenu -i -p "Work (Secs)" -location 3 -theme-str "$PROMPT_STYLE") || continue
+                                            w=$("${ROFI_PROMPT[@]}" -p "Work (Secs)" </dev/null) || continue
                                             w=${w//[!0-9]/}; [[ -z "$w" ]] && continue
-                                            b=$(rofi -dmenu -i -p "Break (Secs)" -location 3 -theme-str "$PROMPT_STYLE") || continue
+                                            b=$("${ROFI_PROMPT[@]}" -p "Break (Secs)" </dev/null) || continue
                                             b=${b//[!0-9]/}; [[ -z "$b" ]] && b=0
                                             echo "$w:$b" > "$POMO_STATE"
                                             save_recent "Pomodoro (${w}s / ${b}s)" "--pomodoro $w $b"
@@ -746,9 +759,9 @@ while true; do
                                             "$DAEMON_SCRIPT" --alarm "$at_ms" "${at_lbl:-Alarm}" & disown
                                             exit 0
                                         elif [[ "$achoice" == *"Set HH:MM"* ]]; then
-                                            at_ms=$(rofi -dmenu -i -p "Alarm HH:MM (24h)" -location 3 -theme-str "$PROMPT_STYLE") || continue
+                                            at_ms=$("${ROFI_PROMPT[@]}" -p "Alarm HH:MM (24h)" </dev/null) || continue
                                             [[ "$at_ms" =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]] || { rofi -e "Use HH:MM, e.g. 07:30"; continue; }
-                                            at_lbl=$(rofi -dmenu -i -p "Label (one word)" -location 3 -theme-str "$PROMPT_STYLE") || continue
+                                            at_lbl=$("${ROFI_PROMPT[@]}" -p "Label (one word)" </dev/null) || continue
                                             at_lbl="${at_lbl// /_}"; [[ -z "$at_lbl" ]] && at_lbl="Alarm"
                                             echo "$at_ms $at_lbl" > "$ALARM_STATE"
                                             save_recent "Alarm ($at_ms $at_lbl)" "--alarm $at_ms $at_lbl"

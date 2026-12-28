@@ -31,8 +31,8 @@ search_dirs = [
     "user_scripts/firefox",
     "user_scripts/theme_matugen",
     "user_scripts/waybar",
-    "user_scripts/tts_stt/dusky_kokoro",
-    "user_scripts/tts_stt/dusky_parakeet",
+    "user_scripts/tts_stt/dusky_phonon",
+    "user_scripts/tts_stt/dusky_granite",
     "user_scripts/starship",
     "user_scripts/keylogger",
 ]
@@ -80,7 +80,6 @@ tasks = [
     # ================= CUSTOM =======================
     # "U | once | paru_packages.sh",
     # ================= Scripts =====================
-    "U | once | 015_set_thunar_terminal.py -t foot",
     "U | 020_desktop_entries.py",
     "U | once | 025_configure_keyboard.sh",
     # "U | 040_long_sleep_timeout.sh",
@@ -90,6 +89,7 @@ tasks = [
     "S | ignore-fail | 055_pacman_reflector.sh",
     # "S | 058_aur_paru_fallback_yay.sh",
     "S | 060_package_installation.py -p updater_packages --no-upgrade --auto-exit",
+    "U | once | 235_default_apps.py --file-manager --set luciole --if-current thunar",
     "S | once | 064_boot_speed_optimization.py",
     # "S | 070_openssh_setup.sh",
     # "U | 075_changing_shell_zsh.sh",
@@ -160,7 +160,7 @@ tasks = [
     # "U | once | 415_mpv_setup.sh",
     # "S | 430_btrfs_zstd_compression_stats.sh",
     "U | once | 434_wayclick_soundpacks_download.sh --auto",
-    # "U | once | 435_key_sound_wayclick_setup.sh --setup",
+    "U | once | 159_dusky_click_setup.py",
     # "U | once | 440_config_bat_notify.sh --default",
     "U | 455_hyprctl_reload.sh",
     # "U | 460_switch_clipboard.sh --terminal --force", no longer required!
@@ -192,6 +192,7 @@ tasks = [
     # "U | once | system_update.sh --pacman",
     "S | once | fix_wayland_session.py",
     "S | once | cleanup_stale_boot_mem_reclaim.py",
+    "U | once | cleanup_stale_dbus_services.py",
     "S | once,ignore-fail | rename_already_deployed_servcies.py",
     "S | once | uninstall_tailscale.sh --uninstall",
     "U | tui_starship.py --apply-state",

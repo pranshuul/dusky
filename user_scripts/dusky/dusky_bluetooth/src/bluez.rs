@@ -49,6 +49,8 @@ const SHUTDOWN_UNREGISTER_TIMEOUT: Duration = Duration::from_millis(400);
 const TRAFFIC_ACTIVE_INTERVAL: Duration = Duration::from_secs(1);
 const TRAFFIC_IDLE_INTERVAL: Duration = Duration::from_secs(2);
 const RFKILL_IDLE_INTERVAL: Duration = Duration::from_secs(3);
+const RFKILL_UNBLOCK_TIMEOUT: Duration = Duration::from_secs(2);
+const RFKILL_PKEXEC_TIMEOUT: Duration = Duration::from_secs(60);
 const HYDRATE_RETRY_DELAYS: [Duration; 4] = [
     Duration::from_millis(500),
     Duration::from_secs(1),
@@ -1496,6 +1498,11 @@ fn handle_command(
             executor
                 .spawn(
                     async move {
+                        if powered {
+                            let active_hci =
+                                adapter_path.rsplit('/').next().map(str::to_owned);
+                            unblock_bluetooth_rfkill(active_hci).await;
+                        }
                         if let Err(err) = set_dbus_property(
                             &conn,
                             &adapter_path,
@@ -1998,6 +2005,70 @@ fn spawn_device_method(
             "bluez-device-op",
         )
         .detach();
+}
+
+fn run_bounded_status(program: &str, args: &[&str], timeout: Duration) -> bool {
+    let Ok(mut child) = std::process::Command::new(program)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+}
+
+/// Clear any software RF-kill block on Bluetooth before powering the adapter on:
+/// try `sudo -n /usr/bin/rfkill` (matching `dusky_tray`), then unprivileged
+/// `/usr/bin/rfkill`, then `pkexec` as a Polkit fallback. Runs on a dedicated OS
+/// thread so `zbus`'s async executor never blocks.
+async fn unblock_bluetooth_rfkill(active_hci: Option<String>) {
+    if !read_bluetooth_rfkill(Path::new("/sys/class/rfkill"), active_hci.as_deref()).soft_blocked {
+        return;
+    }
+    let (tx, rx) = oneshot::channel();
+    let spawned = std::thread::Builder::new()
+        .name("bluetooth-rfkill".into())
+        .spawn(move || {
+            let unblocked = run_bounded_status(
+                "/usr/bin/sudo",
+                &["-n", "/usr/bin/rfkill", "unblock", "bluetooth"],
+                RFKILL_UNBLOCK_TIMEOUT,
+            ) || run_bounded_status(
+                "/usr/bin/rfkill",
+                &["unblock", "bluetooth"],
+                RFKILL_UNBLOCK_TIMEOUT,
+            ) || run_bounded_status(
+                "/usr/bin/pkexec",
+                &["/usr/bin/rfkill", "unblock", "bluetooth"],
+                RFKILL_PKEXEC_TIMEOUT,
+            );
+            let _ = tx.send(unblocked);
+        });
+    if spawned.is_ok() {
+        let _ = rx.await;
+    }
 }
 
 async fn set_dbus_property(

@@ -55,6 +55,7 @@ CHECK_CMDS: dict[str, str] = {
     "neovim": "nvim",
     "zed": "zeditor",
     "yazi": "yazi",
+    "luciole": "luciole",
     "zathura": "zathura",
     "tmux": "tmux",
     "zellij": "zellij",
@@ -215,7 +216,7 @@ SCHEMA: dict[int, list[ConfigItem]] = {
             key="dusky_cursor",
             scope="DEFAULT",
             type_="bool",
-            default=False,
+            default=True,
             group="Compositor",
             extended_help="**Dusky Cursor (Accent-Themed Bibata)**\n\nRecolors Bibata-Modern-Classic bitmaps with the Matugen accent (fill) + mode-aware outline into the `Dusky` XCursor theme and applies it live (`hyprctl setcursor`, gsettings, D-Bus env, Hyprland Lua env, GTK settings). Rebuilds automatically on every theme switch; disable to keep your current cursor untouched."
         ),
@@ -274,13 +275,13 @@ SCHEMA: dict[int, list[ConfigItem]] = {
             extended_help="**Dusky Palette Generation**\n\nGenerates `dusky.json` for all Dusky applications (Rust UI & Dusky TUI)."
         ),
         ConfigItem(
-            label="Dusky Visualizer",
+            label="Dusky Waves",
             key="dusky_visualizer_colors",
             scope="DEFAULT",
             type_="bool",
             default=True,
             group="Dusky Services",
-            extended_help="**Dusky Visualizer Colors**\n\nGenerates palette variables for desktop audio visualizer."
+            extended_help="**Dusky Waves Colors**\n\nGenerates palette variables for the Dusky Waves audio visualizer."
         ),
     ],
 
@@ -379,11 +380,20 @@ SCHEMA: dict[int, list[ConfigItem]] = {
             extended_help="**Yazi File Manager**\n\nGenerates Matugen palette for Yazi terminal file manager."
         ),
         ConfigItem(
+            label="Luciole",
+            key="luciole",
+            scope="DEFAULT",
+            type_="bool",
+            default=True,
+            group="File Managers",
+            extended_help="**Luciole File Manager**\n\nGenerates `luciole-colors.toml` and atomically updates `~/.config/luciole/colors.toml` for live palette and Breeze folder recoloring."
+        ),
+        ConfigItem(
             label="Zathura",
             key="zathura",
             scope="DEFAULT",
             type_="bool",
-            default=False,
+            default=True,
             group="Document Viewers",
             extended_help="**Zathura PDF Viewer**\n\nGenerates `zathura-colors` for zathurarc."
         ),
@@ -587,21 +597,21 @@ SCHEMA: dict[int, list[ConfigItem]] = {
             confirm_message="Apply Standard Workstation profile? This will enable the curated Dusky desktop suite and disable optional extras.",
             preset_payload={
                 "alacritty": False, "beeper": False, "btop": True, "cava": True,
-                "dusky_cursor": False,
+                "dusky_cursor": True,
                 "dusky_sites": True, "dusky": True, "dusky_visualizer_colors": True,
                 "fastfetch": True, "foot": True, "gtk3": True, "gtk4": True,
                 "gtksourceview": True, "hyprland": True, "hyprlock": True,
                 "icon_theme": True, "kate_syntax": True,
                 "kdeglobals": True, "khal": False, "kitty": True, "konsole": True,
                 "konsole_profile": True, "kvantum_kvconfig": False, "kvantum_svg": False,
-                "gimp": False,
+                "gimp": False, "luciole": True,
                 "mako": True, "master_dump": False, "neovim": True, "obs": False,
                 "obsidian": False, "opencode": False, "papirus-folders": False,
                 "pywalfox": True, "qt5ct": True, "qt6ct": True, "rofi": True,
                 "spicetify": False, "standalone_commands": True, "starship": False,
                 "steam": False, "theme_notify": True, "tmux": False, "vesktop": False,
                 "vscode": False, "waybar": True, "wlogout": True, "yazi": True,
-                "zathura": False, "zed": False, "zellij": False
+                "zathura": True, "zed": False, "zellij": False
             },
             extended_help="**Standard Workstation**\n\nCurated Dusky suite: GTK 3/4, Icons, Qt5/6, KDE (kdeglobals + kate_syntax + konsole), Hyprland stack (hyprland, hyprlock, waybar, wlogout, rofi, mako), theme_notify, dusky_tui/visualizer, kitty/foot, neovim/yazi, cava/btop/fastfetch, pywalfox/dusky_sites, standalone_commands. Heavy rebuilders (dusky_cursor, papirus-folders) default to off for instant theme switching."
         ),
@@ -622,7 +632,7 @@ SCHEMA: dict[int, list[ConfigItem]] = {
                 "icon_theme": False, "kate_syntax": False,
                 "kdeglobals": False, "khal": False, "kitty": True, "konsole": False,
                 "konsole_profile": False, "kvantum_kvconfig": False, "kvantum_svg": False,
-                "gimp": False,
+                "gimp": False, "luciole": False,
                 "mako": True, "master_dump": False, "neovim": False, "obs": False,
                 "obsidian": False, "opencode": False, "papirus-folders": False,
                 "pywalfox": False, "qt5ct": False, "qt6ct": False, "rofi": True,
@@ -650,7 +660,7 @@ SCHEMA: dict[int, list[ConfigItem]] = {
                 "icon_theme": True, "kate_syntax": True,
                 "kdeglobals": True, "khal": True, "kitty": True, "konsole": True,
                 "konsole_profile": True, "kvantum_kvconfig": True, "kvantum_svg": True,
-                "gimp": True,
+                "gimp": True, "luciole": True,
                 "mako": True, "master_dump": True, "neovim": True, "obs": True,
                 "obsidian": True, "opencode": True, "papirus-folders": True,
                 "pywalfox": True, "qt5ct": True, "qt6ct": True, "rofi": True,

@@ -130,9 +130,9 @@ CORE_USER_DEFS = {
         "Dusky RAM Monitor",
         "Background monitor that alerts you if RAM usage reaches 95%, or both RAM usage and active ZRAM swap occupancy reach 90%. Clicking the alert opens an interactive Rofi menu to select and terminate memory-heavy processes before a system crash.",
     ),
-    "dusky_visualizer.service": (
-        "Audio Visualizer Daemon",
-        "Background daemon for the audio visualizer. Renders visualizer shapes dynamically in the background.",
+    "dusky_waves.service": (
+        "Dusky Waves",
+        "Native Wayland/Hyprland audio visualizer daemon (zwlr_layer_shell_v1 + wgpu Vulkan/EGL with tiny-skia fallback and PipeWire Cava 16-bit audio).",
     ),
     "dusky_screentime.service": (
         "Screentime Tracker",
@@ -158,6 +158,10 @@ CORE_USER_DEFS = {
     "localai_bridge.service": (
         "Local AI Web Bridge",
         "WebSocket bridge daemon that connects the browser extension to the local AI backend (bridge.py --daemon). Enables the web_ai_bridge Firefox extension to send and receive messages from the local Python bridge over a local WebSocket.",
+    ),
+    "dusky_phonon.socket": (
+        "Dusky Phonon TTS Socket",
+        "Socket-activated control plane for Dusky Phonon TTS (Gradium Phonon). Listens on control.sock with zero idle memory and launches the static dusky_phonon.service on demand.",
     ),
     "dusky_firefox_cache.service": (
         "Firefox Profile RAM Sync",
@@ -391,7 +395,7 @@ CORE_USER_SECTIONS = (
     )),
     ("Panels & Integration", (
         "dusky_network.service",
-        "dusky_notif_time.service", "dusky_visualizer.service", "dusky_screentime.service",
+        "dusky_notif_time.service", "dusky_waves.service", "dusky_screentime.service",
         "dusky-band.service",
     )),
     ("Gaming", (
@@ -399,7 +403,7 @@ CORE_USER_SECTIONS = (
     )),
     ("Media & AI", (
         "pipewire.service", "pipewire-pulse.service", "wireplumber.service",
-        "dusky_llm.service", "localai_bridge.service",
+        "dusky_llm.service", "localai_bridge.service", "dusky_phonon.socket",
     )),
     ("Power & Monitoring", (
         "dusky_battery.service", "dusky_ram_monitor.service",
@@ -517,7 +521,7 @@ def _fetch_all_unit_files(scope: str) -> tuple[set, set, set, dict[str, str]]:
             unit_states[unit] = state
             if state in ENABLED_STATES:
                 enabled_srv.add(unit)
-        elif unit.endswith(".timer"):
+        elif unit.endswith((".timer", ".socket")):
             installed_tmr.add(unit)
             unit_states[unit] = state
 

@@ -295,6 +295,14 @@ hl.window_rule({
     center = true
 })
 
+--- Dusky Calculator (pure Rust, self-sizes per Basic/Scientific/Programmer mode) ---
+hl.window_rule({
+    name = "dusky_calculator_window",
+    match = { class = "^(dusky_calculator)$" },
+    float = true,
+    center = true
+})
+
 --- Gnome Camera ---
 hl.window_rule({
     name = "gnome-camera",
@@ -332,6 +340,15 @@ hl.window_rule({
     match = { class = "^(org.gnome.clocks)$" },
     float = true,
     size = {376, 605}, -- set absolute window size in pixels
+    center = true
+})
+
+--- Dusky Clock (pure Rust) ---
+hl.window_rule({
+    name = "dusky_clock_window",
+    match = { class = "^(dusky_clock)$" },
+    float = true,
+    size = {760, 560},
     center = true
 })
 
@@ -790,18 +807,18 @@ hl.window_rule({
     center = true
 })
 
---- Dusky Wayclick ---
+--- Dusky Click ---
 hl.window_rule({
-    name = "dusky_wayclick.sh",
-    match = { class = "^(dusky_wayclick.sh)$" },
+    name = "dusky_click",
+    match = { class = "^(dusky_click)$" },
     float = true,
     size = {831, 572}
 })
 
---- Dusky Wayclick TUI ---
+--- Dusky Click TUI ---
 hl.window_rule({
-    name = "dusky_tui_wayclick.sh",
-    match = { class = "^(dusky_tui_wayclick.sh)$" },
+    name = "dusky_click_tui",
+    match = { class = "^(dusky_click_tui)$" },
     float = true,
     size = {780, 510}
 })
@@ -989,10 +1006,10 @@ hl.window_rule({
     center = true
 })
 
---- Kokoro_GPU script ---
+--- Dusky Phonon TTS ---
 hl.window_rule({
-    name = "kokoro",
-    match = { class = "^(kokoro)$" },
+    name = "dusky_phonon",
+    match = { class = "^(dusky_phonon)$" },
     float = true,
     pin = true,
     size = {254, 90},
@@ -1001,16 +1018,16 @@ hl.window_rule({
     opaque = true
 })
 
---- Kokoro Setup ---
+--- Dusky Phonon Setup ---
 hl.window_rule({
-    name = "kokoro_installer.sh",
-    match = { class = "^(kokoro_installer.sh)$" },
+    name = "phonon_installer.sh",
+    match = { class = "^(phonon_installer.sh)$" },
     float = true,
     pin = true,
     size = {876, 601}
 })
 
---- parakeet Setup ---
+--- Dusky Granite Setup ---
 hl.window_rule({
     name = "dusky_installer.py",
     match = { class = "^(dusky_installer.py)$" },
@@ -1851,10 +1868,10 @@ hl.layer_rule({
     ignore_alpha = 0.54
 })
 
--- Dusky Visualizer Layer Rule
+-- Dusky Waves Layer Rule
 hl.layer_rule({
-    name = "dusky_visualizer_blur",
-    match = { namespace = "dusky-visualizer" },
+    name = "dusky_waves_blur",
+    match = { namespace = "dusky-waves" },
     blur = true,
     ignore_alpha = 0.0
 })

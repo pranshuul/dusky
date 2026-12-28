@@ -28,13 +28,11 @@ type = "wine"
 
 [runtime.wine]
 prefix_dir = "files/wine-prefix-ew"
-sync_mode = "fsync"
+sync_mode = "auto"
 dxvk = true
-winetricks = ["dxvk"]
-
+winetricks = []
 [graphics]
 gpu = "auto"
-wayland_native = true
 
 [graphics.gamescope]
 enabled = false

@@ -371,7 +371,7 @@ icon = "system-file-manager-symbolic"
 style = "suggested"
 [pages.layout.items.layout.items.properties.buttons.on_press]
 type = "exec"
-command = "thunar \"$HOME/Documents/dusky_backups/\""
+command = "luciole \"$HOME/Documents/dusky_backups/\""
 
 [[pages.layout.items.layout.items]]
 type = "button"
@@ -1219,18 +1219,18 @@ terminal = false
 type = "selection"
 [pages.layout.items.properties]
 title = "File Manager Switch"
-description = "Choose Default: thunar (GUI) vs Yazi (TUI)"
+description = "Choose Default: Luciole (GUI) vs Yazi (TUI)"
 icon = "system-file-manager-symbolic"
 key = "filemanager_switch"
 persistence = "action"
-options = ["Yazi", "thunar"]
-options_map = { "false" = "thunar", "true" = "Yazi" }
+options = ["Yazi", "Luciole"]
+options_map = { "false" = "Luciole", "true" = "Yazi" }
 [pages.layout.items.on_change.Yazi]
 type = "exec"
 command = "$HOME/user_scripts/arch_setup_scripts/scripts/235_default_apps.py --file-manager --set yazi"
-[pages.layout.items.on_change.thunar]
+[pages.layout.items.on_change.Luciole]
 type = "exec"
-command = "$HOME/user_scripts/arch_setup_scripts/scripts/235_default_apps.py --file-manager --set thunar"
+command = "$HOME/user_scripts/arch_setup_scripts/scripts/235_default_apps.py --file-manager --set luciole"
 
 [[pages.layout.items]]
 type = "button"
@@ -2402,7 +2402,7 @@ compact = true
 type = "warning_banner"
 [pages.layout.properties]
 title = ""
-message = "Wayclick needs to be setup first from the setup page"
+message = "Dusky Click needs to be setup first from the setup page"
 icon = ""
 compact = true
 
@@ -2472,18 +2472,18 @@ terminal = false
 [[pages.layout.items]]
 type = "toggle_card"
 [pages.layout.items.properties]
-title = "Wayclick"
+title = "Dusky Click"
 icon = "input-keyboard-symbolic"
-key = "wayclick"
+key = "dusky_click"
 persistence = "action"
 [pages.layout.items.on_toggle.enabled]
 type = "exec"
-command = "$HOME/user_scripts/wayclick/dusky_wayclick.sh"
+command = "dusky_click start"
 mode = "launch"
 terminal = false
 [pages.layout.items.on_toggle.disabled]
 type = "exec"
-command = "$HOME/user_scripts/wayclick/dusky_wayclick.sh"
+command = "dusky_click stop"
 mode = "launch"
 terminal = false
 
@@ -2664,10 +2664,10 @@ title = "Background Services"
 [[pages.layout.items]]
 type = "service"
 [pages.layout.items.properties]
-title = "Audio Visualizer"
-description = "dusky_visualizer background daemon"
+title = "Dusky Waves"
+description = "Native Wayland/Hyprland audio visualizer daemon"
 icon = "audio-x-generic-symbolic"
-service = "dusky_visualizer.service"
+service = "dusky_waves.service"
 scope = "user"
 
 [[pages.layout]]
@@ -2939,22 +2939,22 @@ command = "$HOME/user_scripts/rofi/shader_menu.sh"
 [[pages.layout.items.layout.items]]
 type = "button"
 [pages.layout.items.layout.items.properties]
-title = "Wayland Audio Visualizer"
-description = "Configure Cava visualizer layer parameters, colors, and heights"
+title = "Dusky Waves"
+description = "Configure native Wayland/Hyprland visualizer styles, effects, and audio"
 icon = "audio-volume-high-symbolic"
 
 [[pages.layout.items.layout.items.properties.buttons]]
 icon = "document-edit-symbolic"
 [pages.layout.items.layout.items.properties.buttons.on_press]
 type = "exec"
-command = "$HOME/user_scripts/dusky/dusky_center/dusky_text_editor.py \"$HOME/.config/dusky/settings/way_layers/visualizer/visualizer.json\""
+command = "$HOME/user_scripts/dusky/dusky_center/dusky_text_editor.py \"$HOME/.config/dusky/waves/config.json\""
 
 [[pages.layout.items.layout.items.properties.buttons]]
 icon = "audio-volume-high-symbolic"
 style = "suggested"
 [pages.layout.items.layout.items.properties.buttons.on_press]
 type = "exec"
-command = "kitty --class dusky_tui --title \"Audio Visualizer Options\" --hold python3 $HOME/user_scripts/way_layers/visualizer/tui_visualizer.py"
+command = "kitty --class dusky_tui --title \"Dusky Waves Options\" --hold python3 $HOME/user_scripts/dusky/dusky_waves/tui_waves.py"
 
 
 
@@ -4441,20 +4441,20 @@ description = ""
 [[pages.layout.items]]
 type = "button"
 [pages.layout.items.properties]
-title = "Dusky TTS (Kokoro)"
+title = "Dusky TTS (Phonon)"
 button_text = "Install"
-description = "Supports Nvidia, AMD, CPU"
+description = "Gradium Phonon (CPU q8, optional Nvidia CUDA)"
 icon = "audio-speakers-symbolic"
 
 style = "suggested"
 [pages.layout.items.on_press]
 type = "exec"
-command = "kitty --class kokoro_installer.sh --hold sh -c \"$HOME/user_scripts/tts_stt/dusky_kokoro/kokoro_installer.sh\""
+command = "kitty --class phonon_installer.sh --hold sh -c \"$HOME/user_scripts/tts_stt/dusky_phonon/phonon_installer.sh\""
 
 [[pages.layout.items]]
 type = "button"
 [pages.layout.items.properties]
-title = "Kokoro TTS Engine"
+title = "Phonon TTS Engine"
 description = "Configure voice models, speech rates, and daemon options"
 icon = "audio-speakers-symbolic"
 
@@ -4463,7 +4463,7 @@ icon = "audio-speakers-symbolic"
 style = "suggested"
 [pages.layout.items.properties.buttons.on_press]
 type = "exec"
-command = "kitty --class dusky_kokoro_tui --title \"Kokoro TTS Engine TUI\" --hold $HOME/user_scripts/tts_stt/dusky_kokoro/tui/kokoro_tui.sh"
+command = "kitty --class dusky_tui --title \"Phonon TTS Engine TUI\" --hold python3 $HOME/user_scripts/tts_stt/dusky_phonon/tui_phonon.py"
 
 
 [[pages.layout]]
@@ -4476,7 +4476,7 @@ description = ""
 [[pages.layout.items]]
 type = "button"
 [pages.layout.items.properties]
-title = "Dusky STT (Parakeet)"
+title = "Dusky STT (Granite)"
 button_text = "Install"
 description = "Supports Nvidia, AMD, CPU"
 icon = "microphone-sensitivity-high-symbolic"
@@ -4484,7 +4484,21 @@ icon = "microphone-sensitivity-high-symbolic"
 style = "suggested"
 [pages.layout.items.on_press]
 type = "exec"
-command = "kitty --class dusky_installer.py --hold sh -c \"python3 $HOME/user_scripts/tts_stt/dusky_parakeet/dusky_installer.py\""
+command = "kitty --class dusky_installer.py --hold sh -c \"python3 $HOME/user_scripts/tts_stt/dusky_granite/dusky_installer.py\""
+
+[[pages.layout.items]]
+type = "button"
+[pages.layout.items.properties]
+title = "Granite STT Engine"
+description = "Switch active GPU/iGPU/CPU, timeouts, and hardware presets"
+icon = "audio-input-microphone-symbolic"
+
+[[pages.layout.items.properties.buttons]]
+icon = "audio-input-microphone-symbolic"
+style = "suggested"
+[pages.layout.items.properties.buttons.on_press]
+type = "exec"
+command = "kitty --class dusky_tui --title \"Granite STT Engine TUI\" --hold python3 $HOME/user_scripts/tts_stt/dusky_granite/tui_granite.py"
 
 
 
@@ -4795,37 +4809,36 @@ terminal = false
 [[pages.layout.items]]
 type = "navigation"
 [pages.layout.items.properties]
-title = "Wayclick Setup"
+title = "Dusky Click Setup"
 description = "Mechanical keyboard sounds"
 icon = "input-keyboard-symbolic"
 
 [[pages.layout.items.layout]]
 type = "section"
 [pages.layout.items.layout.properties]
-title = "Wayclick Configuration"
+title = "Dusky Click Configuration"
 
 [[pages.layout.items.layout.items]]
 type = "button"
 [pages.layout.items.layout.items.properties]
-title = "Step 1: Reset"
-description = "Clean existing configuration"
-icon = "edit-delete-symbolic"
-style = "destructive"
-button_text = "Reset"
+title = "Step 1: Devices"
+description = "Inspect input devices"
+icon = "input-keyboard-symbolic"
+button_text = "Inspect"
 [pages.layout.items.layout.items.on_press]
 type = "exec"
-command = "kitty --class dusky_wayclick.sh --hold sh -c \"$HOME/user_scripts/wayclick/dusky_wayclick.sh --reset\""
+command = "kitty --class dusky_click --hold dusky_click devices"
 terminal = false
 
 [[pages.layout.items.layout.items]]
 type = "button"
 [pages.layout.items.layout.items.properties]
 title = "Step 2: Sound Packs"
-description = "Downlaod Sound Packs"
+description = "Download Sound Packs"
 icon = "audio-speakers-symbolic"
 [pages.layout.items.layout.items.on_press]
 type = "exec"
-command = "kitty --class wayclick_soundpacks_download.sh --hold sh -c \"$HOME/user_scripts/wayclick/sounds/wayclick_soundpacks_download.sh --auto --force\""
+command = "kitty --class wayclick_soundpacks_download.sh --hold sh -c \"$HOME/user_scripts/arch_setup_scripts/scripts/434_wayclick_soundpacks_download.sh --auto --force\""
 terminal = false
 
 [[pages.layout.items.layout.items]]
@@ -4833,33 +4846,33 @@ type = "button"
 [pages.layout.items.layout.items.properties]
 title = "Step 3: Install"
 button_text = "Install"
-description = "Setup Dusky Wayclick"
+description = "Build & Setup Dusky Click"
 icon = "system-software-install-symbolic"
 
 style = "suggested"
 [pages.layout.items.layout.items.on_press]
 type = "exec"
-command = "kitty --class dusky_wayclick.sh --hold sh -c \"$HOME/user_scripts/wayclick/dusky_wayclick.sh --setup\""
+command = "kitty --class dusky_click --hold python3 \"$HOME/user_scripts/arch_setup_scripts/scripts/159_dusky_click_setup.py\" --force-rebuild"
 
 [[pages.layout.items.layout.items]]
 type = "button"
 [pages.layout.items.layout.items.properties]
 title = "Step 4: Configuration"
-description = "Manage Wayclick sounds and logic"
+description = "Manage Dusky Click sounds and settings"
 icon = "preferences-desktop-keyboard-shortcuts-symbolic"
 
 [[pages.layout.items.layout.items.properties.buttons]]
 icon = "document-edit-symbolic"
 [pages.layout.items.layout.items.properties.buttons.on_press]
 type = "exec"
-command = "$HOME/user_scripts/dusky/dusky_center/dusky_text_editor.py \"$HOME/user_scripts/wayclick/dusky_wayclick.sh\""
+command = "$HOME/user_scripts/dusky/dusky_center/dusky_text_editor.py \"$HOME/.config/dusky/click/config.toml\""
 
 [[pages.layout.items.layout.items.properties.buttons]]
 icon = "input-keyboard-symbolic"
 style = "suggested"
 [pages.layout.items.layout.items.properties.buttons.on_press]
 type = "exec"
-command = "kitty --class dusky_tui_wayclick.sh --hold sh -c \"$HOME/user_scripts/wayclick/dusky_tui_wayclick.sh\""
+command = "kitty --class dusky_click_tui --hold python3 \"$HOME/user_scripts/dusky/dusky_click/tui_dusky_click.py\""
 terminal = false
 
 [[pages.layout.items]]

@@ -29,17 +29,15 @@ type = "wine"
 [runtime.wine]
 prefix_dir = "files/prefix"
 arch = "win64"
-sync_mode = "fsync"
+sync_mode = "auto"
 large_address_aware = true
-debug = "fixme-all"
+debug = "-all"
 dxvk = true
 vkd3d = true
 redistributables = ["VC_redist.x64.exe"]
-winetricks = ["dxvk"]
-
+winetricks = []
 [graphics]
 gpu = "discrete"
-wayland_native = true
 
 [graphics.gamescope]
 enabled = false
@@ -49,6 +47,3 @@ gamemode = true
 mangohud = false
 fps_limit = 60
 
-[env]
-VKD3D_DEBUG = "info"
-WINE_LARGE_ADDRESS_AWARE = "1"

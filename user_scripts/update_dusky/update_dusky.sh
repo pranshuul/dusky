@@ -71,7 +71,7 @@
 # ==============================================================================
 #
 #  1. Standard user script:
-#     "U | 015_set_thunar_terminal.sh"
+#     "U | 020_desktop_entries.py"
 #
 #  2. Sudo script (will halt the whole updater if it fails):
 #     "S | 060_package_installation.py"
@@ -164,8 +164,8 @@ declare -a SCRIPT_SEARCH_DIRS=(
     "${WORK_TREE}/user_scripts/theme_matugen"
     "${WORK_TREE}/user_scripts/waybar"
     "${WORK_TREE}/user_scripts/starship"
-    "${WORK_TREE}/user_scripts/tts_stt/dusky_kokoro"
-    "${WORK_TREE}/user_scripts/tts_stt/dusky_parakeet"
+    "${WORK_TREE}/user_scripts/tts_stt/dusky_phonon"
+    "${WORK_TREE}/user_scripts/tts_stt/dusky_granite"
 )
 
 # ------------------------------------------------------------------------------
@@ -210,7 +210,6 @@ declare -ra UPDATE_SEQUENCE=(
     "U | paru_packages.sh"
 #================= Scripts =====================
 
-    "U | 015_set_thunar_terminal.py -t foot"
     "U | 020_desktop_entries.py"
     "U | 025_configure_keyboard.sh"
 #    "U | 040_long_sleep_timeout.sh"
@@ -278,7 +277,7 @@ declare -ra UPDATE_SEQUENCE=(
 #    "U | 415_mpv_setup.sh"
 #    "S | 430_btrfs_zstd_compression_stats.sh"
     "U | 434_wayclick_soundpacks_download.sh --auto"
-#    "U | 435_key_sound_wayclick_setup.sh --setup"
+    "U | 159_dusky_click_setup.py"
 #    "U | 440_config_bat_notify.sh --default"
     "U | 455_hyprctl_reload.sh"
 #    "U | 460_switch_clipboard.sh --terminal --force" no longer required!

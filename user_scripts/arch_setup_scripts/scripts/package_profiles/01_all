@@ -68,6 +68,7 @@ python-evdev
 python-pyudev
 fontconfig
 papirus-icon-theme
+breeze-icons
 python-pyquery
 python-textual
 python-rich
@@ -99,8 +100,6 @@ bluez-utils
 bluez-hid2hci
 bluez-libs
 bluez-obex
-blueman
-bluetui
 pavucontrol
 gst-plugins-base
 gst-libav
@@ -141,15 +140,21 @@ sg3_utils
 cpupower
 dust
 dkms
+# luciole
+luciole
+poppler
+glib-networking
+xdg-terminal-exec
+xdg-desktop-portal
 # thunar
-thunar
-thunar-archive-plugin
+# thunar
+# thunar-archive-plugin
 file-roller
-thunar-volman
-thunar-media-tags-plugin
-thunar-shares-plugin
-thunar-vcs-plugin
-tumbler
+# thunar-volman
+# thunar-media-tags-plugin
+# thunar-shares-plugin
+# thunar-vcs-plugin
+# tumbler
 ffmpegthumbnailer
 webp-pixbuf-loader
 poppler-glib
@@ -342,8 +347,6 @@ snapshot
 cameractrls
 loupe
 mousepad
-gnome-calculator
-gnome-clocks
 # Group 13: Productivity
 zathura
 zathura-pdf-mupdf

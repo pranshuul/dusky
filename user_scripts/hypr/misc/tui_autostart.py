@@ -116,22 +116,22 @@ SCHEMA = {
             extended_help="**Network Tray Applet**\n\nLaunches the NetworkManager tray applet automatically."
         ),
         ConfigItem(
-            label="Wallpaper Audio Visualizer",
-            key="audio_visualizer",
+            label="Dusky Waves (Audio Visualizer)",
+            key="dusky_waves",
             scope="autostart",
             type_="bool",
             default=False,
             group="Interface & Desktop",
-            extended_help="**Audio Visualizer Layer**\n\nLaunches background audio visualizer on boot."
+            extended_help="**Dusky Waves**\n\nLaunches the Dusky Waves audio visualizer on boot."
         ),
         ConfigItem(
-            label="Wayclick",
-            key="wayclick",
+            label="Dusky Click",
+            key="dusky_click",
             scope="autostart",
             type_="bool",
             default=False,
             group="Interface & Desktop",
-            extended_help="**Wayclick**\n\nAutomatically launches Wayclick on startup."
+            extended_help="**Dusky Click**\n\nAutomatically launches Dusky Click keyboard sound engine on startup."
         ),
 
         # --- Daemons & Services ---
@@ -808,7 +808,7 @@ SCHEMA = {
             preset_partial=True,
             preset_payload={
                 "xwayland.enabled": False,
-                "autostart.audio_visualizer": False
+                "autostart.dusky_waves": False
             },
             extended_help="**Lightweight Preset**\n\nOptimizes RAM usage by aggressively disabling XWayland and non-essential background layers."
         ),
